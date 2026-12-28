@@ -535,6 +535,7 @@ class ToUint32ArrayAsyncWorker final : public AsyncWorker {
       }
     }
 
+    this->bitmapPersistent.Reset(isolate, info.This());
     this->bitmap = self;
     this->bitmap->beginFreeze();
   }

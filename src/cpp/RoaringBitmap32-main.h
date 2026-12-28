@@ -116,7 +116,11 @@ void RoaringBitmap32_New(const v8::FunctionCallbackInfo<v8::Value> & info) {
   instance->persistent.SetWeak(instance, RoaringBitmap32_WeakCallback, v8::WeakCallbackType::kParameter);
 
   if (readonlyViewOf) {
-    instance->frozenStorage.bufferPersistent.Reset(isolate, holder);
+    // An edge the GC traces: the view keeps its source alive, and a cycle between the two is still collected.
+    v8::Local<v8::Private> sourceKey = v8::Private::ForApi(isolate, addonData->strings.readonly.Get(isolate));
+    if (holder->SetPrivate(isolate->GetCurrentContext(), sourceKey, info[0]).IsNothing()) {
+      return;
+    }
   } else if (!hasCapacity) {
     bool hasParameter = info.Length() != 0 && !info[0]->IsUndefined() && !info[0]->IsNull();
     if (hasParameter) {
@@ -194,7 +198,6 @@ void RoaringBitmap32_asReadonlyView(const v8::FunctionCallbackInfo<v8::Value> & 
   }
 
   if (self->isFrozenForever()) {
-    self->readonlyViewPersistent.Reset(isolate, info.This());
     info.GetReturnValue().Set(info.This());
     return;
   }
@@ -210,7 +213,9 @@ void RoaringBitmap32_asReadonlyView(const v8::FunctionCallbackInfo<v8::Value> & 
       isolate, "RoaringBitmap32::asReadonlyView - failed to create readonly RoaringBitmap32 instance");
   }
 
+  // Weak: the view already keeps this bitmap alive, a strong handle back would leak both.
   self->readonlyViewPersistent.Reset(isolate, vlocal);
+  self->readonlyViewPersistent.SetWeak();
 
   info.GetReturnValue().Set(vlocal);
 }
