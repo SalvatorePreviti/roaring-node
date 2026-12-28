@@ -226,6 +226,17 @@ void getRoaringUsedMemory(const v8::FunctionCallbackInfo<v8::Value> & info) {
 #line 1 "submodules/CRoaring/include/roaring/roaring.h"
 /*
  * An implementation of Roaring Bitmaps in C.
+ *
+ * This is the main public header for the 32-bit CRoaring API. A Roaring bitmap
+ * represents a set of unsigned 32-bit integers by partitioning the value space
+ * into 16-bit chunks and storing each chunk in a container chosen to match the
+ * local data density. Sparse chunks are typically kept as sorted arrays,
+ * denser chunks as bitsets, and long consecutive runs as run containers.
+ *
+ * This hybrid representation aims to keep bitmaps compact while still
+ * supporting fast membership tests, iteration, rank/select queries,
+ * serialization, and set operations such as union, intersection, difference,
+ * and symmetric difference.
  */
 
 #ifndef ROARING_H
@@ -237,7 +248,13 @@ void getRoaringUsedMemory(const v8::FunctionCallbackInfo<v8::Value> & info) {
 
 #line 1 "submodules/CRoaring/include/roaring/roaring_types.h"
 /*
-  Typedefs used by various components
+    Shared type definitions used across the CRoaring public API and internal
+    components.
+
+    This file centralizes common typedefs and small structs that are referenced
+    by multiple headers, including iterator callback signatures, roaring array
+    metadata, statistics structures, and compatibility types used to bridge the
+    C and C++ builds.
 */
 
 #ifndef ROARING_TYPES_H
@@ -250,12 +267,21 @@ void getRoaringUsedMemory(const v8::FunctionCallbackInfo<v8::Value> & info) {
 /*
  * portability.h
  *
+ * This header centralizes compiler-, platform-, and architecture-specific
+ * portability definitions used throughout CRoaring. It provides feature
+ * detection, calling-convention and attribute macros, intrinsic and inline
+ * assembly enablement, endianness helpers, alignment annotations, atomic
+ * reference-count support, and other low-level compatibility glue.
+ *
+ * The goal is to keep these conditional definitions in one place so the rest
+ * of the codebase can rely on a more uniform interface across GCC, Clang,
+ * MSVC, x86/x64, ARM/NEON, and other supported environments.
  */
 
 /**
  * All macros should be prefixed with either CROARING or ROARING.
  * The library uses both ROARING_...
- * as well as CROAIRING_ as prefixes. The ROARING_ prefix is for
+ * as well as CROARING_ as prefixes. The ROARING_ prefix is for
  * macros that are provided by the build system or that are closely
  * related to the format. The header macros may also use ROARING_.
  * The CROARING_ prefix is for internal macros that a user is unlikely
@@ -301,8 +327,15 @@ void getRoaringUsedMemory(const v8::FunctionCallbackInfo<v8::Value> & info) {
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>  // will provide posix_memalign with _POSIX_C_SOURCE as defined above
+#include <string.h>
 #ifdef __GLIBC__
 #include <malloc.h>  // this should never be needed but there are some reports that it is needed.
+#endif
+// alignas/alignof are keywords in C++ and in C23+, where <stdalign.h> is
+// deprecated. Only include it for C11..C17.
+#if !defined(__cplusplus) && \
+    (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L)
+#include <stdalign.h>
 #endif
 
 #ifdef __cplusplus
@@ -319,8 +352,16 @@ extern "C" {  // portability definitions are in global scope, not a namespace
 #endif  // __restrict__
 #endif  // CROARING_REGULAR_VISUAL_STUDIO
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__riscv) || defined(_M_RISCV32) || defined(_M_RISCV64)
+#define CROARING_IS_RISCV 1
+
+#if (defined(__riscv_xlen) && (__riscv_xlen == 64)) || defined(_M_RISCV64)
+#define CROARING_IS_RISCV64 1
+#endif
+
+#elif defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
 // we have an x64 processor
+// (ARM64EC also defines _M_X64, but it targets ARM64 and is handled below)
 #define CROARING_IS_X64 1
 
 #if defined(_MSC_VER) && (_MSC_VER < 1910)
@@ -390,7 +431,12 @@ extern "C" {  // portability definitions are in global scope, not a namespace
 #endif  // SIMDJSON_CLANG_VISUAL_STUDIO
 
 #endif  // CROARING_REGULAR_VISUAL_STUDIO
-#endif  // defined(__x86_64__) || defined(_M_X64)
+#endif  // defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+// we have a 64-bit ARM processor
+#define CROARING_IS_ARM64 1
+#endif
 
 #if !defined(CROARING_USENEON) && !defined(DISABLENEON) && defined(__ARM_NEON)
 #define CROARING_USENEON
@@ -404,7 +450,7 @@ extern "C" {  // portability definitions are in global scope, not a namespace
 #define CROARING_IS_E2K 1
 #endif
 
-#if !CROARING_REGULAR_VISUAL_STUDIO && !defined(CROARING_IS_E2K)
+#if !CROARING_REGULAR_VISUAL_STUDIO && !defined(CROARING_IS_E2K) && !__FILC__
 /* Non-Microsoft C/C++-compatible compiler, assumes that it supports inline
  * assembly */
 #define CROARING_INLINE_ASM 1
@@ -488,6 +534,26 @@ inline int roaring_leading_zeroes(unsigned long long input_num) {
 #define CROARING_WARN_UNUSED __attribute__((warn_unused_result))
 #else
 #define CROARING_WARN_UNUSED
+#endif
+
+// Compilers may fill local variables that have no initializer: GCC and Clang
+// do so under -ftrivial-auto-var-init=zero|pattern (common in hardened
+// builds), and C++26 (P2795R5) leads GCC to zero them by default.
+// CROARING_INDETERMINATE opts a local variable out of that fill. Use it only on
+// scratch buffers that the code always writes before it reads them.
+#if defined(__cplusplus) && __cplusplus > 202302L && \
+    defined(__has_cpp_attribute)
+#if __has_cpp_attribute(indeterminate)
+#define CROARING_INDETERMINATE [[indeterminate]]
+#endif
+#endif
+#if !defined(CROARING_INDETERMINATE) && defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define CROARING_INDETERMINATE __attribute__((uninitialized))
+#endif
+#endif
+#ifndef CROARING_INDETERMINATE
+#define CROARING_INDETERMINATE
 #endif
 
 #define IS_BIG_ENDIAN (*(uint16_t *)"\0\xff" < 0x100)
@@ -624,12 +690,38 @@ static inline int roaring_hamming(uint64_t x) {
 #define CROARING_UNTARGET_AVX512
 #endif
 
+// Inline a function even if the compiler finds it too large. To be used, along
+// with inline, only where the gain is measured.
+#if defined(__GNUC__) || defined(__clang__)
+#define CROARING_ALWAYS_INLINE __attribute__((always_inline))
+#else
+#define CROARING_ALWAYS_INLINE
+#endif
+
 // Allow unaligned memory access
 #if defined(__GNUC__) || defined(__clang__)
 #define CROARING_ALLOW_UNALIGNED __attribute__((no_sanitize("alignment")))
 #else
 #define CROARING_ALLOW_UNALIGNED
 #endif
+
+// Read a value at any address. CROARING_ALLOW_UNALIGNED only silences the
+// sanitizer: the compiler may still assume that a uint16_t * or uint64_t * is
+// aligned. GCC 15 and 16 do when they vectorize loops that exit early, which
+// requires SSE4.1 (e.g., -march=x86-64-v2, the default on some systems), and
+// use instructions that fault with other addresses. Such loops must use these
+// functions if they read the content of a container, since it may be in a
+// buffer (see roaring_bitmap_portable_deserialize_frozen).
+inline uint16_t croaring_loadu_u16(const void *p) {
+    uint16_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
+}
+inline uint64_t croaring_loadu_u64(const void *p) {
+    uint64_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
+}
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__)
 #define CROARING_IS_BIG_ENDIAN (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -664,6 +756,24 @@ static inline int roaring_hamming(uint64_t x) {
 #endif  // __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #endif
 
+// Whether the content of a bitmap in the portable format can be used where it
+// is in a buffer: it is little-endian, and at any address. The compiler may
+// assume that pointers are aligned, so we only list the systems where the reads
+// that it generates work with any address. For example, 32-bit ARM is excluded:
+// some of its instructions (ldrd, ldm) always need aligned addresses.
+#ifndef CROARING_PORTABLE_READABLE_IN_PLACE
+#if CROARING_IS_BIG_ENDIAN
+#define CROARING_PORTABLE_READABLE_IN_PLACE 0
+#elif defined(__x86_64__) || defined(__i386__) || defined(_M_X64) ||   \
+    defined(_M_IX86) || defined(_M_ARM64) || defined(__powerpc64__) || \
+    defined(__wasm__) || defined(__riscv_misaligned_fast) ||           \
+    (defined(__aarch64__) && defined(__ARM_FEATURE_UNALIGNED))
+#define CROARING_PORTABLE_READABLE_IN_PLACE 1
+#else
+#define CROARING_PORTABLE_READABLE_IN_PLACE 0
+#endif
+#endif
+
 // Host <-> big endian conversion.
 #if CROARING_IS_BIG_ENDIAN
 #define croaring_htobe64(x) (x)
@@ -683,6 +793,7 @@ static inline int roaring_hamming(uint64_t x) {
 #if defined(__linux__)
 #define croaring_htobe64(x) bswap_64(x)
 #elif defined(__FreeBSD__)
+#include <sys/endian.h>
 #define croaring_htobe64(x) bswap64(x)
 #else
 #warning "Unknown platform, report as an error"
@@ -702,6 +813,55 @@ static inline int roaring_hamming(uint64_t x) {
 #define croaring_be64toh(x) croaring_htobe64(x)
 // End of host <-> big endian conversion.
 
+// Host <-> little-endian conversion helpers.
+//
+// The CRoaring "portable" serialization format (and the regular
+// roaring_bitmap_serialize / Roaring64Map::write formats which build on it)
+// is defined to be little-endian on the wire. Code that reads or writes
+// multi-byte integers to such buffers must convert between host and
+// little-endian byte order. On little-endian hosts these are no-ops; on
+// big-endian hosts they swap bytes.
+//
+// The "frozen" format is intentionally non-portable and uses native byte
+// order; it must not use these helpers.
+#if CROARING_IS_BIG_ENDIAN
+
+static inline uint16_t croaring_bswap16(uint16_t x) {
+    return (uint16_t)((x << 8) | (x >> 8));
+}
+
+static inline uint32_t croaring_bswap32(uint32_t x) {
+    return ((x & 0x000000FFU) << 24) | ((x & 0x0000FF00U) << 8) |
+           ((x & 0x00FF0000U) >> 8) | ((x & 0xFF000000U) >> 24);
+}
+
+static inline uint64_t croaring_bswap64(uint64_t x) {
+    return ((x & 0x00000000000000FFULL) << 56) |
+           ((x & 0x000000000000FF00ULL) << 40) |
+           ((x & 0x0000000000FF0000ULL) << 24) |
+           ((x & 0x00000000FF000000ULL) << 8) |
+           ((x & 0x000000FF00000000ULL) >> 8) |
+           ((x & 0x0000FF0000000000ULL) >> 24) |
+           ((x & 0x00FF000000000000ULL) >> 40) |
+           ((x & 0xFF00000000000000ULL) >> 56);
+}
+
+#define croaring_htole16(x) croaring_bswap16(x)
+#define croaring_htole32(x) croaring_bswap32(x)
+#define croaring_htole64(x) croaring_bswap64(x)
+
+#else  // CROARING_IS_BIG_ENDIAN
+
+#define croaring_htole16(x) (x)
+#define croaring_htole32(x) (x)
+#define croaring_htole64(x) (x)
+
+#endif  // CROARING_IS_BIG_ENDIAN
+
+#define croaring_letoh16(x) croaring_htole16(x)
+#define croaring_letoh32(x) croaring_htole32(x)
+#define croaring_letoh64(x) croaring_htole64(x)
+
 // Defines for the possible CROARING atomic implementations
 #define CROARING_ATOMIC_IMPL_NONE 1
 #define CROARING_ATOMIC_IMPL_CPP 2
@@ -717,13 +877,13 @@ static inline int roaring_hamming(uint64_t x) {
 #define CROARING_ATOMIC_IMPL CROARING_ATOMIC_IMPL_CPP
 #endif  //__has_include(<atomic>)
 #else
-   // We lack __has_include to check:
+// We lack __has_include to check:
 #define CROARING_ATOMIC_IMPL CROARING_ATOMIC_IMPL_CPP
 #endif  //__has_include
 #elif __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
 #define CROARING_ATOMIC_IMPL CROARING_ATOMIC_IMPL_C
 #elif CROARING_REGULAR_VISUAL_STUDIO
-   // https://www.technetworkhub.com/c11-atomics-in-visual-studio-2022-version-17/
+// https://www.technetworkhub.com/c11-atomics-in-visual-studio-2022-version-17/
 #define CROARING_ATOMIC_IMPL CROARING_ATOMIC_IMPL_C_WINDOWS
 #endif
 #endif  // !defined(CROARING_ATOMIC_IMPL)
@@ -757,6 +917,13 @@ static inline bool croaring_refcount_dec(croaring_refcount_t *val) {
 static inline uint32_t croaring_refcount_get(const croaring_refcount_t *val) {
     return atomic_load_explicit(val, memory_order_relaxed);
 }
+
+// Returns true if the caller holds the only reference, and may thus take
+// exclusive ownership of the object. The "acquire" operation pairs with the
+// "release" operation from dropping the other references.
+static inline bool croaring_refcount_is_unique(const croaring_refcount_t *val) {
+    return atomic_load_explicit(val, memory_order_acquire) == 1;
+}
 #elif CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_CPP
 #include <atomic>
 typedef std::atomic<uint32_t> croaring_refcount_t;
@@ -777,10 +944,15 @@ static inline bool croaring_refcount_dec(croaring_refcount_t *val) {
 static inline uint32_t croaring_refcount_get(const croaring_refcount_t *val) {
     return val->load(std::memory_order_relaxed);
 }
+
+static inline bool croaring_refcount_is_unique(const croaring_refcount_t *val) {
+    return val->load(std::memory_order_acquire) == 1;
+}
 #elif CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_C_WINDOWS
 #include <intrin.h>
 #pragma intrinsic(_InterlockedIncrement)
 #pragma intrinsic(_InterlockedDecrement)
+#pragma intrinsic(_InterlockedOr)
 
 // _InterlockedIncrement and _InterlockedDecrement take a (signed) long, and
 // overflow is defined to wrap, so we can pretend it is a uint32_t for our case
@@ -802,6 +974,12 @@ static inline uint32_t croaring_refcount_get(const croaring_refcount_t *val) {
     // > of the variable updated; all bits are updated in an atomic fashion.
     return *val;
 }
+
+static inline bool croaring_refcount_is_unique(const croaring_refcount_t *val) {
+    // A plain read would not provide the acquire semantics: _InterlockedOr
+    // leaves the value alone while acting as a memory barrier.
+    return _InterlockedOr((croaring_refcount_t *)val, 0) == 1;
+}
 #elif CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_NONE
 #include <assert.h>
 typedef uint32_t croaring_refcount_t;
@@ -813,11 +991,15 @@ static inline void croaring_refcount_inc(croaring_refcount_t *val) {
 static inline bool croaring_refcount_dec(croaring_refcount_t *val) {
     assert(*val > 0);
     *val -= 1;
-    return val == 0;
+    return *val == 0;
 }
 
 static inline uint32_t croaring_refcount_get(const croaring_refcount_t *val) {
     return *val;
+}
+
+static inline bool croaring_refcount_is_unique(const croaring_refcount_t *val) {
+    return *val == 1;
 }
 #else
 #error "Unknown atomic implementation"
@@ -855,9 +1037,23 @@ static inline uint32_t croaring_refcount_get(const croaring_refcount_t *val) {
 // be included, but not isadetection.h: the latter is a
 // strict requirement.
 #line 1 "submodules/CRoaring/include/roaring/isadetection.h"
+/*
+ * isadetection.h
+ *
+ * This header declares the small interface used to detect instruction-set
+ * capabilities relevant to CRoaring's optimized kernels on x64 platforms. It
+ * also defines compile-time feature macros that indicate whether the compiler
+ * toolchain is capable of building AVX-512 code paths.
+ *
+ * The resulting flags are used to decide whether accelerated implementations,
+ * such as AVX2 or AVX-512 variants, can be selected safely at runtime.
+ */
 #ifndef ROARING_ISADETECTION_H
 #define ROARING_ISADETECTION_H
-#if defined(__x86_64__) || defined(_M_AMD64)  // x64
+
+#line 16 "submodules/CRoaring/include/roaring/isadetection.h"
+
+#if CROARING_IS_X64  // x64
 
 #ifndef CROARING_COMPILER_SUPPORTS_AVX512
 #ifdef __has_include
@@ -880,28 +1076,40 @@ static inline uint32_t croaring_refcount_get(const croaring_refcount_t *val) {
 #endif  // #ifndef CROARING_COMPILER_SUPPORTS_AVX512
 #endif  // #ifndef CROARING_COMPILER_SUPPORTS_AVX512
 
+#endif  // CROARING_IS_X64
+
+#if CROARING_IS_X64 || CROARING_IS_ARM64
 #ifdef __cplusplus
 extern "C" {
 namespace roaring {
 namespace internal {
 #endif
 enum {
+    // x64
     ROARING_SUPPORTS_AVX2 = 1,
     ROARING_SUPPORTS_AVX512 = 2,
+    // ARM64
+    ROARING_SUPPORTS_SVE = 4,
+    ROARING_SUPPORTS_SVE2 = 8,
 };
+/**
+ * Returns a bitmask of the ROARING_SUPPORTS_* flags describing the
+ * instruction sets supported by the current processor and operating system.
+ * The result is computed once and cached.
+ */
 int croaring_hardware_support(void);
 #ifdef __cplusplus
 }
 }
 }  // extern "C" { namespace roaring { namespace internal {
 #endif
-#endif  // x64
+#endif  // CROARING_IS_X64 || CROARING_IS_ARM64
 #endif  // ROARING_ISADETECTION_H
 
-#line 609 "submodules/CRoaring/include/roaring/portability.h"
+#line 774 "submodules/CRoaring/include/roaring/portability.h"
 #endif                             /* INCLUDE_PORTABILITY_H_ */
 
-#line 12 "submodules/CRoaring/include/roaring/roaring_types.h"
+#line 18 "submodules/CRoaring/include/roaring/roaring_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -932,6 +1140,8 @@ struct container_s {};
 
 #define ROARING_FLAG_COW UINT8_C(0x1)
 #define ROARING_FLAG_FROZEN UINT8_C(0x2)
+// 64-bit only: ART node arrays alias a frozen buffer (do not art_free).
+#define ROARING_FLAG_FROZEN_ART UINT8_C(0x4)
 
 /**
  * Roaring arrays are array-based key-value pairs having containers as values
@@ -1045,21 +1255,35 @@ typedef struct roaring_container_iterator_s {
 
 #endif /* ROARING_TYPES_H */
 
-#line 13 "submodules/CRoaring/include/roaring/roaring.h"
+#line 24 "submodules/CRoaring/include/roaring/roaring.h"
 
 // Include other headers after roaring_types.h
 #line 1 "submodules/CRoaring/include/roaring/bitset/bitset.h"
+/*
+ * bitset.h
+ *
+ * This bitset is a general-purpose dynamic bitmap storing bits in a contiguous
+ * array of 64-bit words. The array field points to the word buffer, arraysize
+ * records how many words are currently in use, and capacity records how many
+ * words are allocated.
+ *
+ * Unlike the fixed 16-bit-domain container bitset, this structure can grow to
+ * cover an arbitrary number of bit positions. It is useful when callers need a
+ * resizable bitmap with efficient bitwise operations, scans, and shifts over a
+ * larger or runtime-defined domain.
+ */
 #ifndef CROARING_CBITSET_BITSET_H
 #define CROARING_CBITSET_BITSET_H
 
 // For compatibility with MSVC with the use of `restrict`
-#if (__STDC_VERSION__ >= 199901L) || \
+#ifdef __cplusplus
+#define CROARING_CBITSET_RESTRICT
+#elif (__STDC_VERSION__ >= 199901L) || \
     (defined(__GNUC__) && defined(__STDC_VERSION__))
 #define CROARING_CBITSET_RESTRICT restrict
 #else
 #define CROARING_CBITSET_RESTRICT
-#endif  // (__STDC_VERSION__ >= 199901L) || (defined(__GNUC__) &&
-        // defined(__STDC_VERSION__ ))
+#endif
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -1067,7 +1291,7 @@ typedef struct roaring_container_iterator_s {
 #include <stdlib.h>
 #include <string.h>
 
-#line 20 "submodules/CRoaring/include/roaring/bitset/bitset.h"
+#line 34 "submodules/CRoaring/include/roaring/bitset/bitset.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1134,7 +1358,8 @@ bool bitset_grow(bitset_t *bitset, size_t newarraysize);
 bool bitset_trim(bitset_t *bitset);
 
 /* shifts all bits by 's' positions so that the bitset representing values
- * 1,2,10 would represent values 1+s, 2+s, 10+s */
+ * 1,2,10 would represent values 1+s, 2+s, 10+s. Attempts to resize the bitset
+ * (may silently fail, leaving the bitset unchanged) */
 void bitset_shift_left(bitset_t *bitset, size_t s);
 
 /* shifts all bits by 's' positions so that the bitset representing values
@@ -1349,6 +1574,18 @@ inline void bitset_print(const bitset_t *b) {
 #endif
 
 #line 1 "submodules/CRoaring/include/roaring/containers/containers.h"
+/*
+ * containers.h
+ *
+ * This header is the central internal interface for Roaring container
+ * operations. It ties together the concrete container types (array, bitset,
+ * run, and shared containers), their type codes, common helper functions, and
+ * the mixed-operation headers used to combine different representations.
+ *
+ * In practice, it acts as the dispatch layer that lets higher-level bitmap
+ * code manipulate containers through a uniform interface while still selecting
+ * type-specific implementations when needed.
+ */
 #ifndef CONTAINERS_CONTAINERS_H
 #define CONTAINERS_CONTAINERS_H
 
@@ -1357,6 +1594,19 @@ inline void bitset_print(const bitset_t *b) {
 #include <stdio.h>
 
 #line 1 "submodules/CRoaring/include/roaring/bitset_util.h"
+/*
+ * bitset_util.h
+ *
+ * This header collects low-level utility functions for operating on raw
+ * bitsets represented as arrays of 64-bit words. It includes helpers for
+ * setting, clearing, flipping, counting, extracting, and combining bit ranges,
+ * along with architecture-specific SIMD implementations for performance-
+ * critical routines.
+ *
+ * In particular, this file contains accelerated extraction and population-
+ * count code paths for x64 targets using AVX2 and, when supported by the
+ * compiler and hardware, AVX-512.
+ */
 #ifndef CROARING_BITSET_UTIL_H
 #define CROARING_BITSET_UTIL_H
 
@@ -1366,12 +1616,21 @@ inline void bitset_print(const bitset_t *b) {
 /*
  * utilasm.h
  *
+ * This file provides optional inline-assembly helpers for low-level bit
+ * manipulation on supported x86/x64 targets. These macros are used to map a
+ * few performance-sensitive operations, such as shifting, testing, setting,
+ * and clearing bits, to specific machine instructions when inline assembly is
+ * enabled.
+ *
+ * The intent is to centralize these architecture-specific primitives behind a
+ * small interface so the rest of the codebase can use them conditionally while
+ * keeping the generic implementation paths separate.
  */
 
 #ifndef INCLUDE_UTILASM_H_
 #define INCLUDE_UTILASM_H_
 
-#line 10 "submodules/CRoaring/include/roaring/utilasm.h"
+#line 19 "submodules/CRoaring/include/roaring/utilasm.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1381,58 +1640,58 @@ namespace roaring {
 #if defined(CROARING_INLINE_ASM)
 #define CROARING_ASMBITMANIPOPTIMIZATION  // optimization flag
 
-#define ASM_SHIFT_RIGHT(srcReg, bitsReg, destReg) \
-    __asm volatile("shrx %1, %2, %0"              \
-                   : "=r"(destReg)                \
-                   :             /* write */      \
-                   "r"(bitsReg), /* read only */  \
-                   "r"(srcReg)   /* read only */  \
+#define CROARING_ASM_SHIFT_RIGHT(srcReg, bitsReg, destReg) \
+    __asm volatile("shrx %1, %2, %0"                       \
+                   : "=r"(destReg)                         \
+                   :             /* write */               \
+                   "r"(bitsReg), /* read only */           \
+                   "r"(srcReg)   /* read only */           \
     )
 
-#define ASM_INPLACESHIFT_RIGHT(srcReg, bitsReg)  \
-    __asm volatile("shrx %1, %0, %0"             \
-                   : "+r"(srcReg)                \
-                   :            /* read/write */ \
-                   "r"(bitsReg) /* read only */  \
+#define CROARING_ASM_INPLACESHIFT_RIGHT(srcReg, bitsReg) \
+    __asm volatile("shrx %1, %0, %0"                     \
+                   : "+r"(srcReg)                        \
+                   :            /* read/write */         \
+                   "r"(bitsReg) /* read only */          \
     )
 
-#define ASM_SHIFT_LEFT(srcReg, bitsReg, destReg) \
-    __asm volatile("shlx %1, %2, %0"             \
-                   : "=r"(destReg)               \
-                   :             /* write */     \
-                   "r"(bitsReg), /* read only */ \
-                   "r"(srcReg)   /* read only */ \
+#define CROARING_ASM_SHIFT_LEFT(srcReg, bitsReg, destReg) \
+    __asm volatile("shlx %1, %2, %0"                      \
+                   : "=r"(destReg)                        \
+                   :             /* write */              \
+                   "r"(bitsReg), /* read only */          \
+                   "r"(srcReg)   /* read only */          \
     )
 // set bit at position testBit within testByte to 1 and
 // copy cmovDst to cmovSrc if that bit was previously clear
-#define ASM_SET_BIT_INC_WAS_CLEAR(testByte, testBit, count) \
-    __asm volatile(                                         \
-        "bts %2, %0\n"                                      \
-        "sbb $-1, %1\n"                                     \
-        : "+r"(testByte), /* read/write */                  \
-          "+r"(count)                                       \
-        :            /* read/write */                       \
-        "r"(testBit) /* read only */                        \
+#define CROARING_ASM_SET_BIT_INC_WAS_CLEAR(testByte, testBit, count) \
+    __asm volatile(                                                  \
+        "bts %2, %0\n"                                               \
+        "sbb $-1, %1\n"                                              \
+        : "+r"(testByte), /* read/write */                           \
+          "+r"(count)                                                \
+        :            /* read/write */                                \
+        "r"(testBit) /* read only */                                 \
     )
 
-#define ASM_CLEAR_BIT_DEC_WAS_SET(testByte, testBit, count) \
-    __asm volatile(                                         \
-        "btr %2, %0\n"                                      \
-        "sbb $0, %1\n"                                      \
-        : "+r"(testByte), /* read/write */                  \
-          "+r"(count)                                       \
-        :            /* read/write */                       \
-        "r"(testBit) /* read only */                        \
+#define CROARING_ASM_CLEAR_BIT_DEC_WAS_SET(testByte, testBit, count) \
+    __asm volatile(                                                  \
+        "btr %2, %0\n"                                               \
+        "sbb $0, %1\n"                                               \
+        : "+r"(testByte), /* read/write */                           \
+          "+r"(count)                                                \
+        :            /* read/write */                                \
+        "r"(testBit) /* read only */                                 \
     )
 
-#define ASM_BT64(testByte, testBit, count) \
-    __asm volatile(                        \
-        "bt %2,%1\n"                       \
-        "sbb %0,%0" /*could use setb */    \
-        : "=r"(count)                      \
-        :              /* write */         \
-        "r"(testByte), /* read only */     \
-        "r"(testBit)   /* read only */     \
+#define CROARING_ASM_BT64(testByte, testBit, count) \
+    __asm volatile(                                 \
+        "bt %2,%1\n"                                \
+        "sbb %0,%0" /*could use setb */             \
+        : "=r"(count)                               \
+        :              /* write */                  \
+        "r"(testByte), /* read only */              \
+        "r"(testBit)   /* read only */              \
     )
 
 #endif
@@ -1444,7 +1703,7 @@ namespace roaring {
 
 #endif /* INCLUDE_UTILASM_H_ */
 
-#line 8 "submodules/CRoaring/include/roaring/bitset_util.h"
+#line 21 "submodules/CRoaring/include/roaring/bitset_util.h"
 
 #if CROARING_IS_X64
 #ifndef CROARING_COMPILER_SUPPORTS_AVX512
@@ -1521,7 +1780,7 @@ static inline bool bitset_lenrange_empty(const uint64_t *words, uint32_t start,
         return false;
     }
     for (uint32_t i = firstword + 1; i < endword; i++) {
-        if (words[i] != 0) {
+        if (croaring_loadu_u64(words + i) != 0) {
             return false;
         }
     }
@@ -1606,6 +1865,15 @@ size_t bitset_extract_setbits_avx2(const uint64_t *words, size_t length,
                                    uint32_t *out, size_t outcapacity,
                                    uint32_t base);
 
+/*
+ * Same as bitset_extract_setbits_avx2, using AVX-512 (VBMI2) decoding.
+ *
+ * It writes at most "outcapacity" values and requires no padding beyond them:
+ * "out" only needs room for the values that are actually produced.
+ *
+ * Requires AVX-512 VBMI2 (VPCOMPRESSB): only call it when
+ * croaring_hardware_support() reports ROARING_SUPPORTS_AVX512.
+ */
 size_t bitset_extract_setbits_avx512(const uint64_t *words, size_t length,
                                      uint32_t *out, size_t outcapacity,
                                      uint32_t base);
@@ -1641,6 +1909,12 @@ size_t bitset_extract_setbits_sse_uint16(const uint64_t *words, size_t length,
                                          uint16_t *out, size_t outcapacity,
                                          uint16_t base);
 
+/*
+ * Same as bitset_extract_setbits_avx512, writing 16-bit values.
+ *
+ * Requires AVX-512 VBMI2 (VPCOMPRESSB): only call it when
+ * croaring_hardware_support() reports ROARING_SUPPORTS_AVX512.
+ */
 size_t bitset_extract_setbits_avx512_uint16(const uint64_t *words,
                                             size_t length, uint16_t *out,
                                             size_t outcapacity, uint16_t base);
@@ -1671,6 +1945,28 @@ size_t bitset_extract_setbits_uint16(const uint64_t *words, size_t length,
 size_t bitset_extract_intersection_setbits_uint16(
     const uint64_t *__restrict__ words1, const uint64_t *__restrict__ words2,
     size_t length, uint16_t *out, uint16_t base);
+
+/*
+ * Same as bitset_extract_intersection_setbits_uint16, but the caller passes
+ * the number of common set bits ("card", e.g., from a "justcard" function)
+ * and "out" must hold exactly that many values. Knowing the cardinality lets
+ * the function avoid a data-dependent branch per word, which is mispredicted
+ * about once per value on sparse intersections.
+ */
+size_t bitset_extract_intersection_setbits_uint16_with_card(
+    const uint64_t *__restrict__ words1, const uint64_t *__restrict__ words2,
+    size_t length, uint16_t *out, size_t card, uint16_t base);
+
+/*
+ * Same as bitset_extract_intersection_setbits_uint16_with_card, using AVX-512
+ * VBMI2 (VPCOMPRESSB) and no data-dependent branch per word.
+ *
+ * Only call it when croaring_hardware_support() reports
+ * ROARING_SUPPORTS_AVX512.
+ */
+size_t bitset_extract_intersection_setbits_avx512_uint16(
+    const uint64_t *__restrict__ words1, const uint64_t *__restrict__ words2,
+    size_t length, uint16_t *out, size_t card, uint16_t base);
 
 /*
  * Given a bitset having cardinality card, set all bit values in the list (there
@@ -1777,26 +2073,26 @@ inline static uint64_t avx2_harley_seal_popcount256(const __m256i *data,
     uint64_t i = 0;
 
     for (; i < limit; i += 16) {
-        CSA(&twosA, &ones, ones, _mm256_lddqu_si256(data + i),
-            _mm256_lddqu_si256(data + i + 1));
-        CSA(&twosB, &ones, ones, _mm256_lddqu_si256(data + i + 2),
-            _mm256_lddqu_si256(data + i + 3));
+        CSA(&twosA, &ones, ones, _mm256_loadu_si256(data + i),
+            _mm256_loadu_si256(data + i + 1));
+        CSA(&twosB, &ones, ones, _mm256_loadu_si256(data + i + 2),
+            _mm256_loadu_si256(data + i + 3));
         CSA(&foursA, &twos, twos, twosA, twosB);
-        CSA(&twosA, &ones, ones, _mm256_lddqu_si256(data + i + 4),
-            _mm256_lddqu_si256(data + i + 5));
-        CSA(&twosB, &ones, ones, _mm256_lddqu_si256(data + i + 6),
-            _mm256_lddqu_si256(data + i + 7));
+        CSA(&twosA, &ones, ones, _mm256_loadu_si256(data + i + 4),
+            _mm256_loadu_si256(data + i + 5));
+        CSA(&twosB, &ones, ones, _mm256_loadu_si256(data + i + 6),
+            _mm256_loadu_si256(data + i + 7));
         CSA(&foursB, &twos, twos, twosA, twosB);
         CSA(&eightsA, &fours, fours, foursA, foursB);
-        CSA(&twosA, &ones, ones, _mm256_lddqu_si256(data + i + 8),
-            _mm256_lddqu_si256(data + i + 9));
-        CSA(&twosB, &ones, ones, _mm256_lddqu_si256(data + i + 10),
-            _mm256_lddqu_si256(data + i + 11));
+        CSA(&twosA, &ones, ones, _mm256_loadu_si256(data + i + 8),
+            _mm256_loadu_si256(data + i + 9));
+        CSA(&twosB, &ones, ones, _mm256_loadu_si256(data + i + 10),
+            _mm256_loadu_si256(data + i + 11));
         CSA(&foursA, &twos, twos, twosA, twosB);
-        CSA(&twosA, &ones, ones, _mm256_lddqu_si256(data + i + 12),
-            _mm256_lddqu_si256(data + i + 13));
-        CSA(&twosB, &ones, ones, _mm256_lddqu_si256(data + i + 14),
-            _mm256_lddqu_si256(data + i + 15));
+        CSA(&twosA, &ones, ones, _mm256_loadu_si256(data + i + 12),
+            _mm256_loadu_si256(data + i + 13));
+        CSA(&twosB, &ones, ones, _mm256_loadu_si256(data + i + 14),
+            _mm256_loadu_si256(data + i + 15));
         CSA(&foursB, &twos, twos, twosA, twosB);
         CSA(&eightsB, &fours, fours, foursA, foursB);
         CSA(&sixteens, &eights, eights, eightsA, eightsB);
@@ -1814,7 +2110,7 @@ inline static uint64_t avx2_harley_seal_popcount256(const __m256i *data,
     total = _mm256_add_epi64(total, popcount256(ones));
     for (; i < size; i++)
         total =
-            _mm256_add_epi64(total, popcount256(_mm256_lddqu_si256(data + i)));
+            _mm256_add_epi64(total, popcount256(_mm256_loadu_si256(data + i)));
 
     return (uint64_t)(_mm256_extract_epi64(total, 0)) +
            (uint64_t)(_mm256_extract_epi64(total, 1)) +
@@ -1837,49 +2133,49 @@ CROARING_UNTARGET_AVX2
         const uint64_t limit = size - size % 16;                               \
         uint64_t i = 0;                                                        \
         for (; i < limit; i += 16) {                                           \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i),                  \
-                               _mm256_lddqu_si256(data2 + i));                 \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 1),              \
-                               _mm256_lddqu_si256(data2 + i + 1));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i),                  \
+                               _mm256_loadu_si256(data2 + i));                 \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 1),              \
+                               _mm256_loadu_si256(data2 + i + 1));             \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 2),              \
-                               _mm256_lddqu_si256(data2 + i + 2));             \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 3),              \
-                               _mm256_lddqu_si256(data2 + i + 3));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 2),              \
+                               _mm256_loadu_si256(data2 + i + 2));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 3),              \
+                               _mm256_loadu_si256(data2 + i + 3));             \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursA, &twos, twos, twosA, twosB);                           \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 4),              \
-                               _mm256_lddqu_si256(data2 + i + 4));             \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 5),              \
-                               _mm256_lddqu_si256(data2 + i + 5));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 4),              \
+                               _mm256_loadu_si256(data2 + i + 4));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 5),              \
+                               _mm256_loadu_si256(data2 + i + 5));             \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 6),              \
-                               _mm256_lddqu_si256(data2 + i + 6));             \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 7),              \
-                               _mm256_lddqu_si256(data2 + i + 7));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 6),              \
+                               _mm256_loadu_si256(data2 + i + 6));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 7),              \
+                               _mm256_loadu_si256(data2 + i + 7));             \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursB, &twos, twos, twosA, twosB);                           \
             CSA(&eightsA, &fours, fours, foursA, foursB);                      \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 8),              \
-                               _mm256_lddqu_si256(data2 + i + 8));             \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 9),              \
-                               _mm256_lddqu_si256(data2 + i + 9));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 8),              \
+                               _mm256_loadu_si256(data2 + i + 8));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 9),              \
+                               _mm256_loadu_si256(data2 + i + 9));             \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 10),             \
-                               _mm256_lddqu_si256(data2 + i + 10));            \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 11),             \
-                               _mm256_lddqu_si256(data2 + i + 11));            \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 10),             \
+                               _mm256_loadu_si256(data2 + i + 10));            \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 11),             \
+                               _mm256_loadu_si256(data2 + i + 11));            \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursA, &twos, twos, twosA, twosB);                           \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 12),             \
-                               _mm256_lddqu_si256(data2 + i + 12));            \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 13),             \
-                               _mm256_lddqu_si256(data2 + i + 13));            \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 12),             \
+                               _mm256_loadu_si256(data2 + i + 12));            \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 13),             \
+                               _mm256_loadu_si256(data2 + i + 13));            \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 14),             \
-                               _mm256_lddqu_si256(data2 + i + 14));            \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 15),             \
-                               _mm256_lddqu_si256(data2 + i + 15));            \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 14),             \
+                               _mm256_loadu_si256(data2 + i + 14));            \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 15),             \
+                               _mm256_loadu_si256(data2 + i + 15));            \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursB, &twos, twos, twosA, twosB);                           \
             CSA(&eightsB, &fours, fours, foursA, foursB);                      \
@@ -1895,8 +2191,8 @@ CROARING_UNTARGET_AVX2
             _mm256_add_epi64(total, _mm256_slli_epi64(popcount256(twos), 1));  \
         total = _mm256_add_epi64(total, popcount256(ones));                    \
         for (; i < size; i++) {                                                \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i),                  \
-                               _mm256_lddqu_si256(data2 + i));                 \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i),                  \
+                               _mm256_loadu_si256(data2 + i));                 \
             total = _mm256_add_epi64(total, popcount256(A1));                  \
         }                                                                      \
         return (uint64_t)(_mm256_extract_epi64(total, 0)) +                    \
@@ -1918,64 +2214,64 @@ CROARING_UNTARGET_AVX2
         const uint64_t limit = size - size % 16;                               \
         uint64_t i = 0;                                                        \
         for (; i < limit; i += 16) {                                           \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i),                  \
-                               _mm256_lddqu_si256(data2 + i));                 \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i),                  \
+                               _mm256_loadu_si256(data2 + i));                 \
             _mm256_storeu_si256(out + i, A1);                                  \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 1),              \
-                               _mm256_lddqu_si256(data2 + i + 1));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 1),              \
+                               _mm256_loadu_si256(data2 + i + 1));             \
             _mm256_storeu_si256(out + i + 1, A2);                              \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 2),              \
-                               _mm256_lddqu_si256(data2 + i + 2));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 2),              \
+                               _mm256_loadu_si256(data2 + i + 2));             \
             _mm256_storeu_si256(out + i + 2, A1);                              \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 3),              \
-                               _mm256_lddqu_si256(data2 + i + 3));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 3),              \
+                               _mm256_loadu_si256(data2 + i + 3));             \
             _mm256_storeu_si256(out + i + 3, A2);                              \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursA, &twos, twos, twosA, twosB);                           \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 4),              \
-                               _mm256_lddqu_si256(data2 + i + 4));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 4),              \
+                               _mm256_loadu_si256(data2 + i + 4));             \
             _mm256_storeu_si256(out + i + 4, A1);                              \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 5),              \
-                               _mm256_lddqu_si256(data2 + i + 5));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 5),              \
+                               _mm256_loadu_si256(data2 + i + 5));             \
             _mm256_storeu_si256(out + i + 5, A2);                              \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 6),              \
-                               _mm256_lddqu_si256(data2 + i + 6));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 6),              \
+                               _mm256_loadu_si256(data2 + i + 6));             \
             _mm256_storeu_si256(out + i + 6, A1);                              \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 7),              \
-                               _mm256_lddqu_si256(data2 + i + 7));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 7),              \
+                               _mm256_loadu_si256(data2 + i + 7));             \
             _mm256_storeu_si256(out + i + 7, A2);                              \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursB, &twos, twos, twosA, twosB);                           \
             CSA(&eightsA, &fours, fours, foursA, foursB);                      \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 8),              \
-                               _mm256_lddqu_si256(data2 + i + 8));             \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 8),              \
+                               _mm256_loadu_si256(data2 + i + 8));             \
             _mm256_storeu_si256(out + i + 8, A1);                              \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 9),              \
-                               _mm256_lddqu_si256(data2 + i + 9));             \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 9),              \
+                               _mm256_loadu_si256(data2 + i + 9));             \
             _mm256_storeu_si256(out + i + 9, A2);                              \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 10),             \
-                               _mm256_lddqu_si256(data2 + i + 10));            \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 10),             \
+                               _mm256_loadu_si256(data2 + i + 10));            \
             _mm256_storeu_si256(out + i + 10, A1);                             \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 11),             \
-                               _mm256_lddqu_si256(data2 + i + 11));            \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 11),             \
+                               _mm256_loadu_si256(data2 + i + 11));            \
             _mm256_storeu_si256(out + i + 11, A2);                             \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursA, &twos, twos, twosA, twosB);                           \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 12),             \
-                               _mm256_lddqu_si256(data2 + i + 12));            \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 12),             \
+                               _mm256_loadu_si256(data2 + i + 12));            \
             _mm256_storeu_si256(out + i + 12, A1);                             \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 13),             \
-                               _mm256_lddqu_si256(data2 + i + 13));            \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 13),             \
+                               _mm256_loadu_si256(data2 + i + 13));            \
             _mm256_storeu_si256(out + i + 13, A2);                             \
             CSA(&twosA, &ones, ones, A1, A2);                                  \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 14),             \
-                               _mm256_lddqu_si256(data2 + i + 14));            \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 14),             \
+                               _mm256_loadu_si256(data2 + i + 14));            \
             _mm256_storeu_si256(out + i + 14, A1);                             \
-            A2 = avx_intrinsic(_mm256_lddqu_si256(data1 + i + 15),             \
-                               _mm256_lddqu_si256(data2 + i + 15));            \
+            A2 = avx_intrinsic(_mm256_loadu_si256(data1 + i + 15),             \
+                               _mm256_loadu_si256(data2 + i + 15));            \
             _mm256_storeu_si256(out + i + 15, A2);                             \
             CSA(&twosB, &ones, ones, A1, A2);                                  \
             CSA(&foursB, &twos, twos, twosA, twosB);                           \
@@ -1992,8 +2288,8 @@ CROARING_UNTARGET_AVX2
             _mm256_add_epi64(total, _mm256_slli_epi64(popcount256(twos), 1));  \
         total = _mm256_add_epi64(total, popcount256(ones));                    \
         for (; i < size; i++) {                                                \
-            A1 = avx_intrinsic(_mm256_lddqu_si256(data1 + i),                  \
-                               _mm256_lddqu_si256(data2 + i));                 \
+            A1 = avx_intrinsic(_mm256_loadu_si256(data1 + i),                  \
+                               _mm256_loadu_si256(data2 + i));                 \
             _mm256_storeu_si256(out + i, A1);                                  \
             total = _mm256_add_epi64(total, popcount256(A1));                  \
         }                                                                      \
@@ -2161,6 +2457,14 @@ CROARING_UNTARGET_AVX512
 /*
  * array.h
  *
+ * Array containers store a sparse set of 16-bit integers as a sorted dynamic
+ * array. The cardinality field tracks how many values are present, capacity
+ * tracks the allocated length, and array points to the sorted values.
+ *
+ * This representation is used for low-cardinality containers because it is
+ * compact and supports fast iteration and binary-search-based membership
+ * tests. When the number of stored values grows beyond DEFAULT_MAX_SIZE,
+ * CRoaring will typically switch to a denser container representation.
  */
 
 #ifndef INCLUDE_CONTAINERS_ARRAY_H_
@@ -2168,17 +2472,29 @@ CROARING_UNTARGET_AVX512
 
 #include <string.h>
 
-#line 12 "submodules/CRoaring/include/roaring/containers/array.h"
+#line 20 "submodules/CRoaring/include/roaring/containers/array.h"
 
 // Include other headers after roaring_types.h
 #line 1 "submodules/CRoaring/include/roaring/array_util.h"
+/*
+ * array_util.h
+ *
+ * This header provides low-level utility routines for sorted arrays of
+ * 16-bit integers, which are used heavily by CRoaring's array-based
+ * containers and set-operation kernels. It includes search helpers, counting
+ * helpers, and array intersection/difference primitives.
+ *
+ * Some of the routines also have SIMD-accelerated implementations on supported
+ * platforms, allowing efficient operations on sorted integer arrays that form
+ * the basis of sparse container processing.
+ */
 #ifndef CROARING_ARRAY_UTIL_H
 #define CROARING_ARRAY_UTIL_H
 
 #include <stddef.h>  // for size_t
 #include <stdint.h>
 
-#line 8 "submodules/CRoaring/include/roaring/array_util.h"
+#line 20 "submodules/CRoaring/include/roaring/array_util.h"
 
 #if CROARING_IS_X64
 #ifndef CROARING_COMPILER_SUPPORTS_AVX512
@@ -2197,29 +2513,99 @@ namespace internal {
 #endif
 
 /*
- *  Good old binary search.
+ *  Sorted-array search.
  *  Assumes that array is sorted, has logarithmic complexity.
  *  if the result is x, then:
  *     if ( x>0 )  you have array[x] = ikey
  *     if ( x<0 ) then inserting ikey at position -x-1 in array (insuring that
  * array[-x-1]=ikey) keys the array sorted.
+ *
+ * Adapted from array_container_contains: a SIMD-quad block-narrowing
+ * search at gap=16 (Daniel Lemire,
+ * https://lemire.me/blog/2026/04/27/you-can-beat-the-binary-search/)
+ * followed by a scalar in-block scan that recovers the exact insertion
+ * point required by the binarySearch contract.
  */
+CROARING_ALLOW_UNALIGNED
 inline int32_t binarySearch(const uint16_t *array, int32_t lenarray,
                             uint16_t ikey) {
-    int32_t low = 0;
-    int32_t high = lenarray - 1;
-    while (low <= high) {
-        int32_t middleIndex = (low + high) >> 1;
-        uint16_t middleValue = array[middleIndex];
-        if (middleValue < ikey) {
-            low = middleIndex + 1;
-        } else if (middleValue > ikey) {
-            high = middleIndex - 1;
-        } else {
-            return middleIndex;
+    const int32_t gap = 16;
+    if (lenarray < gap) {
+        for (int32_t j = 0; j < lenarray; j++) {
+            const uint16_t v = croaring_loadu_u16(array + j);
+            if (v >= ikey) {
+                return (v == ikey) ? j : -(j + 1);
+            }
+        }
+        return -(lenarray + 1);
+    }
+    const int32_t num_blocks = lenarray / gap;
+    int32_t base = 0;
+    int32_t n = num_blocks;
+    while (n > 3) {
+        int32_t quarter = n >> 2;
+
+        int32_t k1 = array[(base + quarter + 1) * gap - 1];
+        int32_t k2 = array[(base + 2 * quarter + 1) * gap - 1];
+        int32_t k3 = array[(base + 3 * quarter + 1) * gap - 1];
+
+        int32_t c1 = (k1 < ikey);
+        int32_t c2 = (k2 < ikey);
+        int32_t c3 = (k3 < ikey);
+
+        base += (c1 + c2 + c3) * quarter;
+        n -= 3 * quarter;
+    }
+    while (n > 1) {
+        int32_t half = n >> 1;
+        base = (array[(base + half + 1) * gap - 1] < ikey) ? base + half : base;
+        n -= half;
+    }
+    int32_t lo = (array[(base + 1) * gap - 1] < ikey) ? base + 1 : base;
+
+    if (lo < num_blocks) {
+        const int32_t start = lo * gap;
+#if defined(CROARING_IS_X64)
+        // SSE2: subs_epu16 yields zero where lane >= ikey. movemask of an
+        // epi16 compare gives 2 bits per lane; ctz>>1 = lane index. Scan
+        // the first 8 lanes first and exit early when they contain the
+        // answer; otherwise the block-narrowing invariant guarantees the
+        // second-half mask is non-zero.
+        __m128i needle = _mm_set1_epi16((short)ikey);
+        __m128i zero = _mm_setzero_si128();
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(array + start));
+        __m128i ge0 = _mm_cmpeq_epi16(_mm_subs_epu16(needle, v0), zero);
+        unsigned m0 = (unsigned)_mm_movemask_epi8(ge0);
+        if (m0 != 0) {
+            int32_t j = start + (int32_t)(roaring_trailing_zeroes(m0) >> 1);
+            return (array[j] == ikey) ? j : -(j + 1);
+        }
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(array + start + 8));
+        __m128i ge1 = _mm_cmpeq_epi16(_mm_subs_epu16(needle, v1), zero);
+        unsigned m1 = (unsigned)_mm_movemask_epi8(ge1);
+        int32_t j = start + 8 + (int32_t)(roaring_trailing_zeroes(m1) >> 1);
+        return (array[j] == ikey) ? j : -(j + 1);
+#else
+        const int32_t end = start + gap;
+        for (int32_t j = start; j < end; j++) {
+            const uint16_t v = croaring_loadu_u16(array + j);
+            if (v >= ikey) {
+                return (v == ikey) ? j : -(j + 1);
+            }
+        }
+        // Unreachable: the narrowing guarantees the last element of the
+        // selected block is >= ikey.
+        return -(end + 1);
+#endif
+    }
+
+    for (int32_t j = num_blocks * gap; j < lenarray; j++) {
+        const uint16_t v = croaring_loadu_u16(array + j);
+        if (v >= ikey) {
+            return (v == ikey) ? j : -(j + 1);
         }
     }
-    return -(low + 1);
+    return -(lenarray + 1);
 }
 
 /**
@@ -2229,6 +2615,7 @@ inline int32_t binarySearch(const uint16_t *array, int32_t lenarray,
  * between pos and length are smaller than min. otherwise returns the first
  * index x such that array[x] >= min.
  */
+CROARING_ALLOW_UNALIGNED
 static inline int32_t advanceUntil(const uint16_t *array, int32_t pos,
                                    int32_t length, uint16_t min) {
     int32_t lower = pos + 1;
@@ -2307,12 +2694,11 @@ static inline int32_t count_greater(const uint16_t *array, int32_t lenarray,
  * C should have capacity greater than the minimum of s_1 and s_b + 8
  * where 8 is sizeof(__m128i)/sizeof(uint16_t).
  */
-int32_t intersect_vector16(const uint16_t *__restrict__ A, size_t s_a,
-                           const uint16_t *__restrict__ B, size_t s_b,
-                           uint16_t *C);
+int32_t intersect_vector16(const uint16_t *A, size_t s_a, const uint16_t *B,
+                           size_t s_b, uint16_t *C);
 
-int32_t intersect_vector16_inplace(uint16_t *__restrict__ A, size_t s_a,
-                                   const uint16_t *__restrict__ B, size_t s_b);
+int32_t intersect_vector16_inplace(uint16_t *A, size_t s_a, const uint16_t *B,
+                                   size_t s_b);
 
 /**
  * Take an array container and write it out to a 32-bit array, using base
@@ -2327,10 +2713,8 @@ int avx512_array_container_to_uint32_array(void *vout, const uint16_t *array,
 /**
  * Compute the cardinality of the intersection using SSE4 instructions
  */
-int32_t intersect_vector16_cardinality(const uint16_t *__restrict__ A,
-                                       size_t s_a,
-                                       const uint16_t *__restrict__ B,
-                                       size_t s_b);
+int32_t intersect_vector16_cardinality(const uint16_t *A, size_t s_a,
+                                       const uint16_t *B, size_t s_b);
 
 /* Computes the intersection between one small and one large set of uint16_t.
  * Stores the result into buffer and return the number of elements. */
@@ -2366,6 +2750,29 @@ int32_t intersect_uint16_cardinality(const uint16_t *A, const size_t lenA,
  */
 bool intersect_uint16_nonempty(const uint16_t *A, const size_t lenA,
                                const uint16_t *B, const size_t lenB);
+
+#ifndef CROARING_SKEWED_MERGE_RATIO
+#define CROARING_SKEWED_MERGE_RATIO 8
+#endif
+
+/**
+ * True when an array of size_small values is short enough, next to one of
+ * size_large values, that the scalar merges (union_uint16, xor_uint16,
+ * difference_uint16 and the end of the intersections) gallop through the long
+ * array instead of merging.
+ */
+static inline bool croaring_skewed_sizes(size_t size_small, size_t size_large) {
+    return size_small * CROARING_SKEWED_MERGE_RATIO < size_large;
+}
+
+/**
+ * The vectorized union and xor run at several values per cycle, so they only
+ * lose to the galloping merges when the sizes differ by more.
+ */
+#ifndef CROARING_SKEWED_VECTOR_MERGE_RATIO
+#define CROARING_SKEWED_VECTOR_MERGE_RATIO 32
+#endif
+
 /**
  * Generic union function.
  */
@@ -2405,22 +2812,33 @@ size_t union_uint32(const uint32_t *set_1, size_t size_1, const uint32_t *set_2,
 /**
  * A fast SSE-based union function.
  */
-uint32_t union_vector16(const uint16_t *__restrict__ set_1, uint32_t size_1,
-                        const uint16_t *__restrict__ set_2, uint32_t size_2,
-                        uint16_t *__restrict__ buffer);
+uint32_t union_vector16(const uint16_t *set_1, uint32_t size_1,
+                        const uint16_t *set_2, uint32_t size_2,
+                        uint16_t *buffer);
+
+#if CROARING_COMPILER_SUPPORTS_AVX512
+/**
+ * AVX-512 union of two sorted uint16 arrays, using a Batcher bitonic merge
+ * network over 32 lanes. Same contract as union_vector16: `buffer` must have
+ * room for size_1 + size_2 values.
+ */
+uint32_t avx512_union_uint16(const uint16_t *set_1, uint32_t size_1,
+                             const uint16_t *set_2, uint32_t size_2,
+                             uint16_t *buffer);
+#endif  // CROARING_COMPILER_SUPPORTS_AVX512
+
 /**
  * A fast SSE-based XOR function.
  */
-uint32_t xor_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
-                      const uint16_t *__restrict__ array2, uint32_t length2,
-                      uint16_t *__restrict__ output);
+uint32_t xor_vector16(const uint16_t *array1, uint32_t length1,
+                      const uint16_t *array2, uint32_t length2,
+                      uint16_t *output);
 
 /**
  * A fast SSE-based difference function.
  */
-int32_t difference_vector16(const uint16_t *__restrict__ A, size_t s_a,
-                            const uint16_t *__restrict__ B, size_t s_b,
-                            uint16_t *C);
+int32_t difference_vector16(const uint16_t *A, size_t s_a, const uint16_t *B,
+                            size_t s_b, uint16_t *C);
 
 /**
  * Generic union function, returns just the cardinality.
@@ -2465,6 +2883,17 @@ bool memequals(const void *s1, const void *s2, size_t n);
 
 // The preferences are a separate file to separate out tweakable parameters
 #line 1 "submodules/CRoaring/include/roaring/containers/perfparameters.h"
+/*
+ * perfparameters.h
+ *
+ * This header centralizes a small set of performance-tuning constants and
+ * heuristic defaults used by CRoaring container code. These parameters control
+ * decisions such as initial container sizing and when lazy or eager operations
+ * may convert between container representations.
+ *
+ * In practice, these values encode trade-offs between memory use, allocation
+ * overhead, and execution speed for common workloads.
+ */
 #ifndef PERFPARAMETERS_H_
 #define PERFPARAMETERS_H_
 
@@ -2492,19 +2921,19 @@ enum { RUN_DEFAULT_INIT_SIZE = 0 };
 enum { ARRAY_DEFAULT_INIT_SIZE = 0 };
 
 /* automatic bitset conversion during lazy or */
-#ifndef LAZY_OR_BITSET_CONVERSION
-#define LAZY_OR_BITSET_CONVERSION true
+#ifndef CROARING_LAZY_OR_BITSET_CONVERSION
+#define CROARING_LAZY_OR_BITSET_CONVERSION true
 #endif
 
 /* automatically attempt to convert a bitset to a full run during lazy
  * evaluation */
-#ifndef LAZY_OR_BITSET_CONVERSION_TO_FULL
-#define LAZY_OR_BITSET_CONVERSION_TO_FULL true
+#ifndef CROARING_LAZY_OR_BITSET_CONVERSION_TO_FULL
+#define CROARING_LAZY_OR_BITSET_CONVERSION_TO_FULL true
 #endif
 
 /* automatically attempt to convert a bitset to a full run */
-#ifndef OR_BITSET_CONVERSION_TO_FULL
-#define OR_BITSET_CONVERSION_TO_FULL true
+#ifndef CROARING_OR_BITSET_CONVERSION_TO_FULL
+#define CROARING_OR_BITSET_CONVERSION_TO_FULL true
 #endif
 
 #ifdef __cplusplus
@@ -2599,7 +3028,7 @@ PPDerived movable_CAST_HELPER(Base **ptr_to_ptr) {
 
 #endif /* INCLUDE_CONTAINERS_CONTAINER_DEFS_H_ */
 
-#line 17 "submodules/CRoaring/include/roaring/containers/array.h"
+#line 25 "submodules/CRoaring/include/roaring/containers/array.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -2731,6 +3160,14 @@ int array_container_to_uint32_array(void *vout, const array_container_t *cont,
 /* Compute the number of runs */
 int32_t array_container_number_of_runs(const array_container_t *ac);
 
+/**
+ * Return the number of runs, but may stop counting and return a partial
+ * count once it exceeds limit. Any returned value greater than limit is a
+ * lower bound on the number of runs; otherwise it is exact.
+ */
+int32_t array_container_number_of_runs_up_to(const array_container_t *ac,
+                                             int32_t limit);
+
 /*
  * Print this container using printf (useful for debugging).
  */
@@ -2825,6 +3262,7 @@ bool array_container_is_subset(const array_container_t *container1,
  * accordingly.
  * Otherwise, it returns false and update start_rank.
  */
+CROARING_ALLOW_UNALIGNED
 static inline bool array_container_select(const array_container_t *container,
                                           uint32_t *start_rank, uint32_t rank,
                                           uint32_t *element) {
@@ -2917,32 +3355,83 @@ static inline bool array_container_remove(array_container_t *arr,
 }
 
 /* Check whether x is present.  */
+CROARING_ALLOW_UNALIGNED
 inline bool array_container_contains(const array_container_t *arr,
                                      uint16_t pos) {
-    //    return binarySearch(arr->array, arr->cardinality, pos) >= 0;
-    // binary search with fallback to linear search for short ranges
-    int32_t low = 0;
-    const uint16_t *carr = (const uint16_t *)arr->array;
-    int32_t high = arr->cardinality - 1;
-    //    while (high - low >= 0) {
-    while (high >= low + 16) {
-        int32_t middleIndex = (low + high) >> 1;
-        uint16_t middleValue = carr[middleIndex];
-        if (middleValue < pos) {
-            low = middleIndex + 1;
-        } else if (middleValue > pos) {
-            high = middleIndex - 1;
-        } else {
-            return true;
+    /**
+     * SIMD Quad algorithm
+     * Daniel Lemire, "You can beat the binary search," in Daniel Lemire's blog,
+     *  April 27, 2026,
+     * https://lemire.me/blog/2026/04/27/you-can-beat-the-binary-search/.
+     */
+    const int32_t gap = 16;
+    const uint16_t *carr = arr->array;
+    int32_t cardinality = arr->cardinality;
+    if (cardinality < gap) {
+        for (int32_t j = 0; j < cardinality; j++) {
+            const uint16_t v = croaring_loadu_u16(carr + j);
+            if (v >= pos) return v == pos;
         }
+        return false;
+    }
+    int32_t num_blocks = cardinality / gap;
+    int32_t base = 0;
+    int32_t n = num_blocks;
+    while (n > 3) {
+        int32_t quarter = n >> 2;
+
+        int32_t k1 = carr[(base + quarter + 1) * gap - 1];
+        int32_t k2 = carr[(base + 2 * quarter + 1) * gap - 1];
+        int32_t k3 = carr[(base + 3 * quarter + 1) * gap - 1];
+
+        int32_t c1 = (k1 < pos);
+        int32_t c2 = (k2 < pos);
+        int32_t c3 = (k3 < pos);
+
+        base += (c1 + c2 + c3) * quarter;
+        n -= 3 * quarter;
+    }
+    while (n > 1) {
+        int32_t half = n >> 1;
+        base = (carr[(base + half + 1) * gap - 1] < pos) ? base + half : base;
+        n -= half;
+    }
+    int32_t lo = (carr[(base + 1) * gap - 1] < pos) ? base + 1 : base;
+
+    if (lo < num_blocks) {
+        const uint16_t *blk = carr + lo * gap;
+#ifdef CROARING_USENEON
+        uint16x8_t needle = vdupq_n_u16(pos);
+        uint16x8_t v0 = vld1q_u16(blk);
+        uint16x8_t v1 = vld1q_u16(blk + 8);
+        uint16x8_t hit =
+            vorrq_u16(vceqq_u16(v0, needle), vceqq_u16(v1, needle));
+#ifdef __arm__
+        uint16x4_t hit8 = vmax_u16(vget_low_u16(hit), vget_high_u16(hit));
+        uint16x4_t hit4 = vpmax_u16(hit8, hit8);
+        return vget_lane_u32(hit4, 0) != 0;
+#else /* __aarch64__ */
+        return vmaxvq_u16(hit) != 0;
+#endif
+#elif defined(CROARING_IS_X64)
+        __m128i needle = _mm_set1_epi16((short)pos);
+        __m128i v0 = _mm_loadu_si128((const __m128i *)blk);
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(blk + 8));
+        __m128i hit = _mm_or_si128(_mm_cmpeq_epi16(v0, needle),
+                                   _mm_cmpeq_epi16(v1, needle));
+        return _mm_movemask_epi8(hit) != 0;
+#else
+        for (int32_t j = 0; j < gap; j++) {
+            const uint16_t v = croaring_loadu_u16(blk + j);
+            if (v >= pos) return v == pos;
+        }
+        return false;
+#endif
     }
 
-    for (int i = low; i <= high; i++) {
-        uint16_t v = carr[i];
-        if (v == pos) {
-            return true;
-        }
-        if (v > pos) return false;
+    for (int32_t j = num_blocks * gap; j < cardinality; j++) {
+        uint16_t v = croaring_loadu_u16(carr + j);
+        if (v >= pos) return (v == pos);
     }
     return false;
 }
@@ -2978,12 +3467,14 @@ static inline bool array_container_contains_range(const array_container_t *arr,
 }
 
 /* Returns the smallest value (assumes not empty) */
+CROARING_ALLOW_UNALIGNED
 inline uint16_t array_container_minimum(const array_container_t *arr) {
     if (arr->cardinality == 0) return 0;
     return arr->array[0];
 }
 
 /* Returns the largest value (assumes not empty) */
+CROARING_ALLOW_UNALIGNED
 inline uint16_t array_container_maximum(const array_container_t *arr) {
     if (arr->cardinality == 0) return 0;
     return arr->array[arr->cardinality - 1];
@@ -3110,6 +3601,15 @@ static inline void array_container_remove_range(array_container_t *array,
 /*
  * bitset.h
  *
+ * Bitset containers store a set of 16-bit integers as a fixed-size bitmap.
+ * The words pointer references an array of 64-bit words covering the full
+ * 16-bit domain, with one bit per possible value. The cardinality field tracks
+ * the number of set bits; when it is BITSET_UNKNOWN_CARDINALITY, the count must
+ * be recomputed from the bitmap contents.
+ *
+ * This representation is used for denser containers because membership tests,
+ * set operations, and sequential scans can be implemented efficiently with
+ * word-level bitwise operations.
  */
 
 #ifndef INCLUDE_CONTAINERS_BITSET_H_
@@ -3118,10 +3618,10 @@ static inline void array_container_remove_range(array_container_t *array,
 #include <stdbool.h>
 #include <stdint.h>
 
-#line 13 "submodules/CRoaring/include/roaring/containers/bitset.h"
+#line 22 "submodules/CRoaring/include/roaring/containers/bitset.h"
 
 // Include other headers after roaring_types.h
-#line 19 "submodules/CRoaring/include/roaring/containers/bitset.h"
+#line 28 "submodules/CRoaring/include/roaring/containers/bitset.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -3153,6 +3653,10 @@ typedef struct bitset_container_s bitset_container_t;
 /* Create a new bitset. Return NULL in case of failure. */
 bitset_container_t *bitset_container_create(void);
 
+/* Create a bitset without zeroing the words. Caller must overwrite `words`
+ * before the container is used. Return NULL in case of failure. */
+bitset_container_t *bitset_container_create_uninitialized(void);
+
 /* Free memory. */
 void bitset_container_free(bitset_container_t *bitset);
 
@@ -3178,9 +3682,9 @@ static inline void bitset_container_set(bitset_container_t *bitset,
     uint64_t shift = 6;
     uint64_t offset;
     uint64_t p = pos;
-    ASM_SHIFT_RIGHT(p, shift, offset);
+    CROARING_ASM_SHIFT_RIGHT(p, shift, offset);
     uint64_t load = bitset->words[offset];
-    ASM_SET_BIT_INC_WAS_CLEAR(load, p, bitset->cardinality);
+    CROARING_ASM_SET_BIT_INC_WAS_CLEAR(load, p, bitset->cardinality);
     bitset->words[offset] = load;
 }
 
@@ -3190,9 +3694,9 @@ static inline void bitset_container_set(bitset_container_t *bitset,
     uint64_t shift = 6;
     uint64_t offset;
     uint64_t p = pos;
-    ASM_SHIFT_RIGHT(p, shift, offset);
+    CROARING_ASM_SHIFT_RIGHT(p, shift, offset);
     uint64_t load = bitset->words[offset];
-    ASM_CLEAR_BIT_DEC_WAS_SET(load, p, bitset->cardinality);
+    CROARING_ASM_CLEAR_BIT_DEC_WAS_SET(load, p, bitset->cardinality);
     bitset->words[offset] = load;
 }*/
 
@@ -3203,11 +3707,11 @@ static inline bool bitset_container_add(bitset_container_t *bitset,
     uint64_t shift = 6;
     uint64_t offset;
     uint64_t p = pos;
-    ASM_SHIFT_RIGHT(p, shift, offset);
+    CROARING_ASM_SHIFT_RIGHT(p, shift, offset);
     uint64_t load = bitset->words[offset];
     // could be possibly slightly further optimized
     const int32_t oldcard = bitset->cardinality;
-    ASM_SET_BIT_INC_WAS_CLEAR(load, p, bitset->cardinality);
+    CROARING_ASM_SET_BIT_INC_WAS_CLEAR(load, p, bitset->cardinality);
     bitset->words[offset] = load;
     return bitset->cardinality - oldcard;
 }
@@ -3219,21 +3723,22 @@ static inline bool bitset_container_remove(bitset_container_t *bitset,
     uint64_t shift = 6;
     uint64_t offset;
     uint64_t p = pos;
-    ASM_SHIFT_RIGHT(p, shift, offset);
+    CROARING_ASM_SHIFT_RIGHT(p, shift, offset);
     uint64_t load = bitset->words[offset];
     // could be possibly slightly further optimized
     const int32_t oldcard = bitset->cardinality;
-    ASM_CLEAR_BIT_DEC_WAS_SET(load, p, bitset->cardinality);
+    CROARING_ASM_CLEAR_BIT_DEC_WAS_SET(load, p, bitset->cardinality);
     bitset->words[offset] = load;
     return oldcard - bitset->cardinality;
 }
 
 /* Get the value of the ith bit.  */
+CROARING_ALLOW_UNALIGNED
 inline bool bitset_container_get(const bitset_container_t *bitset,
                                  uint16_t pos) {
     uint64_t word = bitset->words[pos >> 6];
     const uint64_t p = pos;
-    ASM_INPLACESHIFT_RIGHT(word, p);
+    CROARING_ASM_INPLACESHIFT_RIGHT(word, p);
     return word & 1;
 }
 
@@ -3286,6 +3791,7 @@ static inline bool bitset_container_remove(bitset_container_t *bitset,
 }
 
 /* Get the value of the ith bit.  */
+CROARING_ALLOW_UNALIGNED
 inline bool bitset_container_get(const bitset_container_t *bitset,
                                  uint16_t pos) {
     const uint64_t word = bitset->words[pos >> 6];
@@ -3298,6 +3804,7 @@ inline bool bitset_container_get(const bitset_container_t *bitset,
  * Check if all bits are set in a range of positions from pos_start (included)
  * to pos_end (excluded).
  */
+CROARING_ALLOW_UNALIGNED
 static inline bool bitset_container_get_range(const bitset_container_t *bitset,
                                               uint32_t pos_start,
                                               uint32_t pos_end) {
@@ -3318,7 +3825,7 @@ static inline bool bitset_container_get_range(const bitset_container_t *bitset,
 
     for (uint32_t i = start + 1;
          (i < BITSET_CONTAINER_SIZE_IN_WORDS) && (i < end); ++i) {
-        if (bitset->words[i] != UINT64_C(0xFFFFFFFFFFFFFFFF)) return false;
+        if (croaring_loadu_u64(bitset->words + i) != UINT64_MAX) return false;
     }
 
     return true;
@@ -3365,7 +3872,7 @@ int bitset_container_compute_cardinality(const bitset_container_t *bitset);
 static inline bool bitset_container_empty(const bitset_container_t *bitset) {
     if (bitset->cardinality == BITSET_UNKNOWN_CARDINALITY) {
         for (int i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; i++) {
-            if ((bitset->words[i]) != 0) return false;
+            if (croaring_loadu_u64(bitset->words + i) != 0) return false;
         }
         return true;
     }
@@ -3528,7 +4035,15 @@ static inline int32_t bitset_container_serialized_size_in_bytes(void) {
 /**
  * Return the the number of runs.
  */
-int bitset_container_number_of_runs(bitset_container_t *bc);
+int bitset_container_number_of_runs(const bitset_container_t *bc);
+
+/**
+ * Return the number of runs, but may stop counting and return a partial
+ * count once it exceeds limit. Any returned value greater than limit is a
+ * lower bound on the number of runs; otherwise it is exact.
+ */
+int32_t bitset_container_number_of_runs_up_to(const bitset_container_t *bc,
+                                              int32_t limit);
 
 bool bitset_container_iterate(const bitset_container_t *cont, uint32_t base,
                               roaring_iterator iterator, void *ptr);
@@ -3623,6 +4138,15 @@ int bitset_container_index_equalorlarger(const bitset_container_t *container,
 /*
  * convert.h
  *
+ * This header declares conversion helpers between the different Roaring
+ * container representations: array, bitset, and run containers. These
+ * routines are used when an operation produces data better represented in a
+ * different form, or when the library wants to switch to the most space-
+ * efficient container type.
+ *
+ * In addition to direct conversions, the file also provides helpers that
+ * choose between candidate result representations based on cardinality and
+ * storage efficiency.
  */
 
 #ifndef INCLUDE_CONTAINERS_CONVERT_H_
@@ -3632,12 +4156,20 @@ int bitset_container_index_equalorlarger(const bitset_container_t *container,
 /*
  * run.h
  *
+ * Run containers store a set of 16-bit integers as a sorted array of
+ * non-overlapping runs. Each run is represented by a starting value and a
+ * length, encoding one contiguous interval of present integers.
+ *
+ * This representation is effective when the data contains long consecutive
+ * ranges because it compresses many adjacent values into a small number of
+ * run records while still supporting search and set operations over the
+ * interval list.
  */
 
 #ifndef INCLUDE_CONTAINERS_RUN_H_
 #define INCLUDE_CONTAINERS_RUN_H_
 
-#line 10 "submodules/CRoaring/include/roaring/containers/run.h"
+#line 18 "submodules/CRoaring/include/roaring/containers/run.h"
 
 // Include other headers after roaring_types.h
 #include <assert.h>
@@ -3645,7 +4177,7 @@ int bitset_container_index_equalorlarger(const bitset_container_t *container,
 #include <stdint.h>
 #include <string.h>
 
-#line 20 "submodules/CRoaring/include/roaring/containers/run.h"
+#line 28 "submodules/CRoaring/include/roaring/containers/run.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -3729,6 +4261,7 @@ static inline void recoverRoomAtIndex(run_container_t *run, uint16_t index) {
 /**
  * Good old binary search through rle data
  */
+CROARING_ALLOW_UNALIGNED
 inline int32_t interleavedBinarySearch(const rle16_t *array, int32_t lenarray,
                                        uint16_t ikey) {
     int32_t low = 0;
@@ -3878,6 +4411,7 @@ static inline bool run_container_remove(run_container_t *run, uint16_t pos) {
 }
 
 /* Check whether `pos' is present in `run'.  */
+CROARING_ALLOW_UNALIGNED
 inline bool run_container_contains(const run_container_t *run, uint16_t pos) {
     int32_t index = interleavedBinarySearch(run->runs, run->n_runs, pos);
     if (index >= 0) return true;
@@ -3894,6 +4428,7 @@ inline bool run_container_contains(const run_container_t *run, uint16_t pos) {
  * Check whether all positions in a range of positions from pos_start (included)
  * to pos_end (excluded) is present in `run'.
  */
+CROARING_ALLOW_UNALIGNED
 static inline bool run_container_contains_range(const run_container_t *run,
                                                 uint32_t pos_start,
                                                 uint32_t pos_end) {
@@ -4012,6 +4547,7 @@ static inline rle16_t run_container_append_value_first(run_container_t *run,
 
 /* Check whether the container spans the whole chunk (cardinality = 1<<16).
  * This check can be done in constant time (inexpensive). */
+CROARING_ALLOW_UNALIGNED
 static inline bool run_container_is_full(const run_container_t *run) {
     rle16_t vl = run->runs[0];
     return (run->n_runs == 1) && (vl.value == 0) && (vl.length == 0xFFFF);
@@ -4079,6 +4615,14 @@ static inline int32_t run_container_serialized_size_in_bytes(int32_t num_runs) {
            sizeof(rle16_t) * num_runs;  // each run requires 2 2-byte entries.
 }
 
+/**
+ * The largest number of runs for which a run container is no larger than a
+ * bitset container once serialized: 2 + 4 * 2047 = 8190 <= 8192 bytes, while
+ * 2048 runs take 8194 bytes. A run container with more runs should become an
+ * array or a bitset container.
+ */
+#define RUN_CONTAINER_MAX_EFFICIENT_RUNS 2047
+
 bool run_container_iterate(const run_container_t *cont, uint32_t base,
                            roaring_iterator iterator, void *ptr);
 bool run_container_iterate64(const run_container_t *cont, uint32_t base,
@@ -4135,6 +4679,45 @@ bool run_container_is_subset(const run_container_t *container1,
                              const run_container_t *container2);
 
 /**
+ * Appends the run [start, start + length] to the n_runs sorted runs in `runs',
+ * xoring it with the last run, and returns the new number of runs. `runs' must
+ * have room for n_runs + 1 runs. Follows the Java implementation closely.
+ */
+static inline int32_t run_append_exclusive(rle16_t *runs, int32_t n_runs,
+                                           uint16_t start, uint16_t length) {
+    rle16_t *last_run = n_runs ? runs + (n_runs - 1) : NULL;
+    const int old_end = n_runs ? last_run->value + last_run->length + 1 : -1;
+    if (start > old_end) {
+        runs[n_runs] = CROARING_MAKE_RLE16(start, length);
+        return n_runs + 1;
+    }
+    if (start == old_end) {  // we merge
+        last_run->length += length + 1;
+        return n_runs;
+    }
+    const int new_end = start + length + 1;
+    if (start == last_run->value) {  // wipe out previous
+        if (new_end < old_end) {
+            *last_run = CROARING_MAKE_RLE16(new_end, old_end - new_end - 1);
+        } else if (new_end > old_end) {
+            *last_run = CROARING_MAKE_RLE16(old_end, new_end - old_end - 1);
+        } else {
+            return n_runs - 1;
+        }
+        return n_runs;
+    }
+    last_run->length = start - last_run->value - 1;
+    if (new_end < old_end) {
+        runs[n_runs] = CROARING_MAKE_RLE16(new_end, old_end - new_end - 1);
+        return n_runs + 1;
+    } else if (new_end > old_end) {
+        runs[n_runs] = CROARING_MAKE_RLE16(old_end, new_end - old_end - 1);
+        return n_runs + 1;
+    }
+    return n_runs;
+}
+
+/**
  * Used in a start-finish scan that appends segments, for XOR and NOT
  */
 
@@ -4187,6 +4770,7 @@ inline uint16_t run_container_minimum(const run_container_t *run) {
 }
 
 /* Returns the largest value (assumes not empty) */
+CROARING_ALLOW_UNALIGNED
 inline uint16_t run_container_maximum(const run_container_t *run) {
     if (run->n_runs == 0) return 0;
     return run->runs[run->n_runs - 1].value + run->runs[run->n_runs - 1].length;
@@ -4205,6 +4789,7 @@ int run_container_get_index(const run_container_t *arr, uint16_t x);
 
 /* Returns the index of the first run containing a value at least as large as x,
  * or -1 */
+CROARING_ALLOW_UNALIGNED
 inline int run_container_index_equalorlarger(const run_container_t *arr,
                                              uint16_t x) {
     int32_t index = interleavedBinarySearch(arr->runs, arr->n_runs, x);
@@ -4269,9 +4854,11 @@ nruns_greater);
  */
 static inline void run_container_shift_tail(run_container_t *run, int32_t count,
                                             int32_t distance) {
+    assert(count >= 0 && count <= run->n_runs);   // the tail exists
+    assert(run->n_runs - count + distance >= 0);  // left shift stays in bounds
     if (distance > 0) {
-        if (run->capacity < count + distance) {
-            run_container_grow(run, count + distance, true);
+        if (run->capacity < run->n_runs + distance) {
+            run_container_grow(run, run->n_runs + distance, true);
         }
     }
     int32_t srcpos = run->n_runs - count;
@@ -4346,7 +4933,7 @@ static inline void run_container_remove_range(run_container_t *run,
 
 #endif /* INCLUDE_CONTAINERS_RUN_H_ */
 
-#line 12 "submodules/CRoaring/include/roaring/containers/convert.h"
+#line 21 "submodules/CRoaring/include/roaring/containers/convert.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -4413,11 +5000,21 @@ container_t *container_from_run_range(const run_container_t *run, uint32_t min,
 #line 1 "submodules/CRoaring/include/roaring/containers/mixed_andnot.h"
 /*
  * mixed_andnot.h
+ *
+ * This header declares mixed-container difference operations of the form
+ * `A \ B` (also called andnot) between Roaring container types such as array,
+ * bitset, and run containers. These helpers are used when the operands have
+ * different internal representations and the result may need to change
+ * representation depending on density.
+ *
+ * The file includes both allocating and inplace-oriented variants so callers
+ * can either materialize a fresh result or reuse storage when that is
+ * efficient and semantically allowed.
  */
 #ifndef INCLUDE_CONTAINERS_MIXED_ANDNOT_H_
 #define INCLUDE_CONTAINERS_MIXED_ANDNOT_H_
 
-#line 10 "submodules/CRoaring/include/roaring/containers/mixed_andnot.h"
+#line 20 "submodules/CRoaring/include/roaring/containers/mixed_andnot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -4637,6 +5234,15 @@ bool run_container_equals_bitset(const run_container_t* container1,
 /*
  * mixed_intersection.h
  *
+ * This header declares intersection operations between different Roaring
+ * container types, such as array, bitset, and run containers. These mixed
+ * routines are used when the input containers have different internal
+ * representations and the implementation must choose the appropriate result
+ * form based on the data.
+ *
+ * In addition to materializing intersections, the file also provides helpers
+ * for intersection cardinality, intersection predicates, and selected inplace
+ * variants.
  */
 
 #ifndef INCLUDE_CONTAINERS_MIXED_INTERSECTION_H_
@@ -4647,7 +5253,7 @@ bool run_container_equals_bitset(const run_container_t* container1,
  * to have the same type as the inputs.  Eg, array intersection
  */
 
-#line 17 "submodules/CRoaring/include/roaring/containers/mixed_intersection.h"
+#line 26 "submodules/CRoaring/include/roaring/containers/mixed_intersection.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -4738,12 +5344,21 @@ bool bitset_bitset_container_intersection_inplace(
 /*
  * mixed_negation.h
  *
+ * This header declares negation (complement) operations for Roaring
+ * containers, both over the full 16-bit container domain and over specified
+ * subranges. Depending on the input representation and the density of the
+ * complement, the result may need to switch between array, bitset, and run
+ * containers.
+ *
+ * The file includes both allocating and inplace-oriented variants so callers
+ * can choose between simple result construction and reuse of an existing
+ * container when that is practical.
  */
 
 #ifndef INCLUDE_CONTAINERS_MIXED_NEGATION_H_
 #define INCLUDE_CONTAINERS_MIXED_NEGATION_H_
 
-#line 12 "submodules/CRoaring/include/roaring/containers/mixed_negation.h"
+#line 21 "submodules/CRoaring/include/roaring/containers/mixed_negation.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -4819,6 +5434,17 @@ bool array_container_negation_range_inplace(array_container_t *src,
                                             const int range_end,
                                             container_t **dst);
 
+/* Negation across a range of the container.
+ * Compute the negation of src and write the result to *dst, which is not
+ * preallocated. Unlike array_container_negation_range, the result may be a
+ * run container: the negation of a sparse array over a large range has few
+ * runs. Returns the typecode of the result.
+ */
+int array_container_negation_range_to_any(const array_container_t *src,
+                                          const int range_start,
+                                          const int range_end,
+                                          container_t **dst);
+
 /* Negation across a range of the container
  * Compute the  negation of src  and write the result
  * to *dst.  A true return value indicates a bitset result,
@@ -4878,12 +5504,18 @@ int run_container_negation_range_inplace(run_container_t *src,
 /*
  * mixed_subset.h
  *
+ * This header declares subset-checking routines between different Roaring
+ * container types. These helpers are used when two containers do not share the
+ * same representation and a direct type-specific subset predicate is needed.
+ *
+ * Each function answers whether all values from one container are contained in
+ * another, across combinations of array, bitset, and run containers.
  */
 
 #ifndef CONTAINERS_MIXED_SUBSET_H_
 #define CONTAINERS_MIXED_SUBSET_H_
 
-#line 12 "submodules/CRoaring/include/roaring/containers/mixed_subset.h"
+#line 18 "submodules/CRoaring/include/roaring/containers/mixed_subset.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -4931,8 +5563,16 @@ bool bitset_container_is_subset_run(const bitset_container_t* container1,
 
 #line 1 "submodules/CRoaring/include/roaring/containers/mixed_union.h"
 /*
- * mixed_intersection.h
+ * mixed_union.h
  *
+ * This header declares union operations between different Roaring container
+ * types, such as array, bitset, and run containers. These mixed-operation
+ * helpers are used when the two input containers do not share the same
+ * representation and the result may need to stay in, or be converted to, a
+ * representation chosen according to the data.
+ *
+ * The file includes regular, lazy, and inplace variants so callers can select
+ * between fully maintained results and faster deferred-maintenance paths.
  */
 
 #ifndef INCLUDE_CONTAINERS_MIXED_UNION_H_
@@ -4943,7 +5583,7 @@ bool bitset_container_is_subset_run(const bitset_container_t* container1,
  * to have the same type as the inputs.  Eg, bitset unions
  */
 
-#line 17 "submodules/CRoaring/include/roaring/containers/mixed_union.h"
+#line 25 "submodules/CRoaring/include/roaring/containers/mixed_union.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -5050,6 +5690,14 @@ void run_bitset_container_lazy_union(const run_container_t *src_1,
 /*
  * mixed_xor.h
  *
+ * This header declares XOR operations between different Roaring container
+ * types, such as array, bitset, and run containers. These "mixed" routines
+ * handle cases where the two inputs do not share the same representation and
+ * where the most appropriate output representation may depend on the data.
+ *
+ * It includes regular, lazy, and inplace variants so higher-level bitmap code
+ * can choose between fully normalized results and faster deferred-maintenance
+ * paths.
  */
 
 #ifndef INCLUDE_CONTAINERS_MIXED_XOR_H_
@@ -5066,7 +5714,7 @@ void run_bitset_container_lazy_union(const run_container_t *src_1,
  * (They are not truly in place.)
  */
 
-#line 23 "submodules/CRoaring/include/roaring/containers/mixed_xor.h"
+#line 31 "submodules/CRoaring/include/roaring/containers/mixed_xor.h"
 
 // #include "containers.h"
 
@@ -5223,7 +5871,7 @@ int run_run_container_ixor(run_container_t *src_1, const run_container_t *src_2,
 
 #endif
 
-#line 20 "submodules/CRoaring/include/roaring/containers/containers.h"
+#line 32 "submodules/CRoaring/include/roaring/containers/containers.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -5472,6 +6120,12 @@ static inline bool container_is_full(const container_t *c, uint8_t typecode) {
 }
 
 static inline int container_shrink_to_fit(container_t *c, uint8_t type) {
+    // Other bitmaps, maybe on other threads, read a shared container's array:
+    // only its sole holder may move it.
+    if (type == SHARED_CONTAINER_TYPE &&
+        !croaring_refcount_is_unique(&CAST_shared(c)->counter)) {
+        return 0;
+    }
     c = container_mutable_unwrap_shared(c, &type);
     switch (type) {
         case BITSET_CONTAINER_TYPE:
@@ -5703,11 +6357,16 @@ static inline container_t *container_add(
                 return bitset;
             }
         } break;
-        case RUN_CONTAINER_TYPE:
-            // per Java, no container type adjustments are done (revisit?)
-            run_container_add(CAST_run(c), val);
+        case RUN_CONTAINER_TYPE: {
+            run_container_t *rc = CAST_run(c);
+            run_container_add(rc, val);
+            if (rc->n_runs > RUN_CONTAINER_MAX_EFFICIENT_RUNS) {
+                // too many runs: an array or a bitset is smaller
+                return convert_run_to_efficient_container(rc, new_typecode);
+            }
             *new_typecode = RUN_CONTAINER_TYPE;
             return c;
+        }
         default:
             assert(false);
             roaring_unreachable;
@@ -5742,11 +6401,17 @@ static inline container_t *container_remove(
             *new_typecode = typecode;
             array_container_remove(CAST_array(c), val);
             return c;
-        case RUN_CONTAINER_TYPE:
-            // per Java, no container type adjustments are done (revisit?)
-            run_container_remove(CAST_run(c), val);
+        case RUN_CONTAINER_TYPE: {
+            run_container_t *rc = CAST_run(c);
+            // removing a value from the middle of a run splits it in two
+            run_container_remove(rc, val);
+            if (rc->n_runs > RUN_CONTAINER_MAX_EFFICIENT_RUNS) {
+                // too many runs: an array or a bitset is smaller
+                return convert_run_to_efficient_container(rc, new_typecode);
+            }
             *new_typecode = RUN_CONTAINER_TYPE;
             return c;
+        }
         default:
             assert(false);
             roaring_unreachable;
@@ -5755,13 +6420,18 @@ static inline container_t *container_remove(
 }
 
 /**
- * Check whether a value is in a container, requires a  typecode
+ * Check whether a value is in a container, requires a typecode
  */
-static inline bool container_contains(
+inline bool container_contains(
     const container_t *c, uint16_t val,
     uint8_t typecode  // !!! should be second argument?
 ) {
-    c = container_unwrap_shared(c, &typecode);
+    if (typecode == SHARED_CONTAINER_TYPE) {
+        typecode = const_CAST_shared(c)->typecode;
+        assert(typecode != SHARED_CONTAINER_TYPE);
+        c = const_CAST_shared(c)->container;
+    }
+
     switch (typecode) {
         case BITSET_CONTAINER_TYPE:
             return bitset_container_get(const_CAST_bitset(c), val);
@@ -6423,7 +7093,7 @@ static inline container_t *container_ior(container_t *c1, uint8_t type1,
         case CONTAINER_PAIR(BITSET, BITSET):
             bitset_container_or(const_CAST_bitset(c1), const_CAST_bitset(c2),
                                 CAST_bitset(c1));
-#ifdef OR_BITSET_CONVERSION_TO_FULL
+#if CROARING_OR_BITSET_CONVERSION_TO_FULL
             if (CAST_bitset(c1)->cardinality == (1 << 16)) {  // we convert
                 result = run_container_create_range(0, (1 << 16));
                 *result_type = RUN_CONTAINER_TYPE;
@@ -6530,7 +7200,7 @@ static inline container_t *container_lazy_ior(container_t *c1, uint8_t type1,
     container_t *result = NULL;
     switch (PAIR_CONTAINER_TYPES(type1, type2)) {
         case CONTAINER_PAIR(BITSET, BITSET):
-#ifdef LAZY_OR_BITSET_CONVERSION_TO_FULL
+#if CROARING_LAZY_OR_BITSET_CONVERSION_TO_FULL
             // if we have two bitsets, we might as well compute the cardinality
             bitset_container_or(const_CAST_bitset(c1), const_CAST_bitset(c2),
                                 CAST_bitset(c1));
@@ -6929,7 +7599,7 @@ static inline container_t *container_ixor(container_t *c1, uint8_t type1,
  * If the returned pointer is identical to c1, then the container has been
  * modified.
  * If the returned pointer is different from c1, then a new container has been
- * created and the caller is responsible for freeing it.
+ * created. The original container is freed by container_lazy_ixor.
  * The type of the first container may change. Returns the modified
  * (and possibly new) container
  *
@@ -7208,9 +7878,8 @@ static inline container_t *container_not(const container_t *c, uint8_t type,
                     : ARRAY_CONTAINER_TYPE;
             return result;
         case ARRAY_CONTAINER_TYPE:
-            result = bitset_container_create();
-            *result_type = BITSET_CONTAINER_TYPE;
-            array_container_negation(const_CAST_array(c), CAST_bitset(result));
+            *result_type = (uint8_t)array_container_negation_range_to_any(
+                const_CAST_array(c), 0, 1 << 16, &result);
             return result;
         case RUN_CONTAINER_TYPE:
             *result_type =
@@ -7242,11 +7911,8 @@ static inline container_t *container_not_range(const container_t *c,
                     : ARRAY_CONTAINER_TYPE;
             return result;
         case ARRAY_CONTAINER_TYPE:
-            *result_type =
-                array_container_negation_range(const_CAST_array(c), range_start,
-                                               range_end, &result)
-                    ? BITSET_CONTAINER_TYPE
-                    : ARRAY_CONTAINER_TYPE;
+            *result_type = (uint8_t)array_container_negation_range_to_any(
+                const_CAST_array(c), range_start, range_end, &result);
             return result;
         case RUN_CONTAINER_TYPE:
             *result_type = (uint8_t)run_container_negation_range(
@@ -7275,9 +7941,8 @@ static inline container_t *container_inot(container_t *c, uint8_t type,
             return result;
         case ARRAY_CONTAINER_TYPE:
             // will never be inplace
-            result = bitset_container_create();
-            *result_type = BITSET_CONTAINER_TYPE;
-            array_container_negation(CAST_array(c), CAST_bitset(result));
+            *result_type = (uint8_t)array_container_negation_range_to_any(
+                CAST_array(c), 0, 1 << 16, &result);
             array_container_free(CAST_array(c));
             return result;
         case RUN_CONTAINER_TYPE:
@@ -7308,10 +7973,9 @@ static inline container_t *container_inot_range(container_t *c, uint8_t type,
                                : ARRAY_CONTAINER_TYPE;
             return result;
         case ARRAY_CONTAINER_TYPE:
-            *result_type = array_container_negation_range_inplace(
-                               CAST_array(c), range_start, range_end, &result)
-                               ? BITSET_CONTAINER_TYPE
-                               : ARRAY_CONTAINER_TYPE;
+            *result_type = (uint8_t)array_container_negation_range_to_any(
+                CAST_array(c), range_start, range_end, &result);
+            array_container_free(CAST_array(c));
             return result;
         case RUN_CONTAINER_TYPE:
             *result_type = (uint8_t)run_container_negation_range_inplace(
@@ -7412,6 +8076,58 @@ static inline int container_rank(const container_t *c, uint8_t type,
     assert(false);
     roaring_unreachable;
     return false;
+}
+
+// number of values in [min, max], with min <= max <= 0xFFFF
+static inline int container_range_cardinality(const container_t *c,
+                                              uint8_t type, uint32_t min,
+                                              uint32_t max) {
+    c = container_unwrap_shared(c, &type);
+    switch (type) {
+        case BITSET_CONTAINER_TYPE: {
+            const bitset_container_t *bitset = const_CAST_bitset(c);
+            // For a wide range, count the values outside it instead.
+            if (max - min >= (1 << 15) &&
+                bitset->cardinality != BITSET_UNKNOWN_CARDINALITY) {
+                int outside = 0;
+                if (min > 0) {
+                    outside +=
+                        bitset_lenrange_cardinality(bitset->words, 0, min - 1);
+                }
+                if (max < 0xFFFF) {
+                    outside += bitset_lenrange_cardinality(
+                        bitset->words, max + 1, 0xFFFF - max - 1);
+                }
+                return bitset->cardinality - outside;
+            }
+            return bitset_lenrange_cardinality(bitset->words, min, max - min);
+        }
+        case ARRAY_CONTAINER_TYPE: {
+            const array_container_t *array = const_CAST_array(c);
+            int below =
+                min > 0 ? array_container_rank(array, (uint16_t)(min - 1)) : 0;
+            return array_container_rank(array, (uint16_t)max) - below;
+        }
+        case RUN_CONTAINER_TYPE: {
+            const run_container_t *run = const_CAST_run(c);
+            int sum = 0;
+            for (int32_t i = 0; i < run->n_runs; i++) {
+                uint32_t start = run->runs[i].value;
+                uint32_t end = start + run->runs[i].length;
+                if (start > max) break;
+                if (end < min) continue;
+                sum += (int)((end < max ? end : max) -
+                             (start > min ? start : min) + 1);
+            }
+            return sum;
+        }
+        default:
+            assert(false);
+            roaring_unreachable;
+    }
+    assert(false);
+    roaring_unreachable;
+    return 0;
 }
 
 // bulk version of container_rank(); return number of consumed elements
@@ -7526,12 +8242,9 @@ static inline container_t *container_add_range(container_t *c, uint8_t type,
             int32_t nruns_less = rle16_count_less(
                 run->runs, run->n_runs - nruns_greater, (uint16_t)min);
 
-            int32_t run_size_bytes =
-                (nruns_less + 1 + nruns_greater) * sizeof(rle16_t);
-            int32_t bitset_size_bytes =
-                BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
+            int32_t nruns_after = nruns_less + 1 + nruns_greater;
 
-            if (run_size_bytes <= bitset_size_bytes) {
+            if (nruns_after <= RUN_CONTAINER_MAX_EFFICIENT_RUNS) {
                 run_container_add_range_nruns(run, min, max, nruns_less,
                                               nruns_greater);
                 *result_type = RUN_CONTAINER_TYPE;
@@ -7641,6 +8354,7 @@ roaring_container_iterator_t container_init_iterator_last(const container_t *c,
  * Moves the iterator to the next entry. Returns true and sets `value` if a
  * value is present.
  */
+CROARING_ALLOW_UNALIGNED
 inline bool container_iterator_next(const container_t *c, uint8_t typecode,
                                     roaring_container_iterator_t *it,
                                     uint16_t *value) {
@@ -7660,7 +8374,7 @@ inline bool container_iterator_next(const container_t *c, uint8_t typecode,
             while (word == 0 &&
                    (wordindex + 1 < BITSET_CONTAINER_SIZE_IN_WORDS)) {
                 wordindex++;
-                word = bc->words[wordindex];
+                word = croaring_loadu_u64(bc->words + wordindex);
             }
             if (word != 0) {
                 it->index = wordindex * 64 + roaring_trailing_zeroes(word);
@@ -7709,6 +8423,7 @@ inline bool container_iterator_next(const container_t *c, uint8_t typecode,
  * Moves the iterator to the previous entry. Returns true and sets `value` if a
  * value is present.
  */
+CROARING_ALLOW_UNALIGNED
 inline bool container_iterator_prev(const container_t *c, uint8_t typecode,
                                     roaring_container_iterator_t *it,
                                     uint16_t *value) {
@@ -7724,7 +8439,7 @@ inline bool container_iterator_prev(const container_t *c, uint8_t typecode,
                 bc->words[wordindex] & (UINT64_MAX >> (63 - (it->index % 64)));
 
             while (word == 0 && --wordindex >= 0) {
-                word = bc->words[wordindex];
+                word = croaring_loadu_u64(bc->words + wordindex);
             }
             if (word == 0) {
                 return false;
@@ -7801,6 +8516,32 @@ bool container_iterator_read_into_uint64(const container_t *c, uint8_t typecode,
                                          uint16_t *value_out);
 
 /**
+ * Reads up to `count` entries backward from the container, writing them into
+ * `buf` as `high16 | entry` in descending order. Returns true and sets
+ * `value_out` if a value is present before the entries read. Sets `consumed`
+ * to the number of values read. `count` should be greater than zero.
+ *
+ * `value_out` must be initialized to the current value yielded by the iterator.
+ */
+bool container_iterator_read_backward_into_uint32(
+    const container_t *c, uint8_t typecode, roaring_container_iterator_t *it,
+    uint32_t high16, uint32_t *buf, uint32_t count, uint32_t *consumed,
+    uint16_t *value_out);
+
+/**
+ * Reads up to `count` entries backward from the container, writing them into
+ * `buf` as `high48 | entry` in descending order. Returns true and sets
+ * `value_out` if a value is present before the entries read. Sets `consumed`
+ * to the number of values read. `count` should be greater than zero.
+ *
+ * `value_out` must be initialized to the current value yielded by the iterator.
+ */
+bool container_iterator_read_backward_into_uint64(
+    const container_t *c, uint8_t typecode, roaring_container_iterator_t *it,
+    uint64_t high48, uint64_t *buf, uint32_t count, uint32_t *consumed,
+    uint16_t *value_out);
+
+/**
  * Skips the next `skip_count` entries in the container iterator. Returns true
  * and sets `value_out` if a value is present after skipping. Returns false if
  * the end of the container is reached during the skip operation. Sets
@@ -7834,6 +8575,35 @@ bool container_iterator_skip_backward(const container_t *c, uint8_t typecode,
                                       uint32_t *consumed_count,
                                       uint16_t *value_out);
 
+/**
+ * Finds the end of the consecutive run starting at the current iterator
+ * position within a container. Returns the low16 of the last consecutive
+ * value. If there are more values in the container after the run,
+ * *has_more is set to true, the iterator is positioned at the next value,
+ * and *value is updated to that value. Otherwise *has_more is set to false.
+ *
+ * *value must be the low 16 bits of the current value at the iterator's
+ * position on entry.
+ */
+uint16_t container_iterator_find_run_end(const container_t *c, uint8_t typecode,
+                                         roaring_container_iterator_t *it,
+                                         uint16_t *value, bool *has_more);
+
+/**
+ * Finds the start of the consecutive run ending at the current iterator
+ * position within a container. Returns the low16 of the first consecutive
+ * value. If there are more values in the container before the run,
+ * *has_more is set to true, the iterator is positioned at the previous value,
+ * and *value is updated to that value. Otherwise *has_more is set to false.
+ *
+ * *value must be the low 16 bits of the current value at the iterator's
+ * position on entry.
+ */
+uint16_t container_iterator_find_run_start(const container_t *c,
+                                           uint8_t typecode,
+                                           roaring_container_iterator_t *it,
+                                           uint16_t *value, bool *has_more);
+
 #ifdef __cplusplus
 }
 }
@@ -7843,9 +8613,22 @@ bool container_iterator_skip_backward(const container_t *c, uint8_t typecode,
 #endif
 
 #line 1 "submodules/CRoaring/include/roaring/memory.h"
+/*
+ * memory.h
+ *
+ * This header defines CRoaring's memory-allocation abstraction layer. It
+ * declares the function pointer types and hook structure used to override the
+ * library's malloc/realloc/calloc/free and aligned allocation routines, along
+ * with the wrapper functions used throughout the codebase.
+ *
+ * This allows applications to integrate CRoaring with custom allocators,
+ * memory trackers, arenas, or platform-specific aligned allocation policies
+ * without changing the rest of the library code.
+ */
 #ifndef INCLUDE_ROARING_MEMORY_H_
 #define INCLUDE_ROARING_MEMORY_H_
 
+#include <stdbool.h>
 #include <stddef.h>  // for size_t
 
 #ifdef __cplusplus
@@ -7877,6 +8660,20 @@ void roaring_free(void*);
 void* roaring_aligned_malloc(size_t, size_t);
 void roaring_aligned_free(void*);
 
+// Internal: shrinks p to size bytes, freeing it at 0 as realloc(p, 0) varies.
+// Returns the block to keep, p if realloc fails; *shrunk: whether it shrank.
+static inline void* croaring_realloc_shrink(void* p, size_t size,
+                                            bool* shrunk) {
+    if (size == 0) {
+        roaring_free(p);
+        *shrunk = true;
+        return NULL;
+    }
+    void* q = roaring_realloc(p, size);
+    *shrunk = q != NULL;
+    return q != NULL ? q : p;
+}
+
 #ifdef __cplusplus
 }
 #endif
@@ -7884,6 +8681,20 @@ void roaring_aligned_free(void*);
 #endif  // INCLUDE_ROARING_MEMORY_H_
 
 #line 1 "submodules/CRoaring/include/roaring/roaring_array.h"
+/*
+ * roaring_array.h
+ *
+ * This file declares the roaring_array helper structure and the operations
+ * used to manage it. A roaring array is the top-level index used by a 32-bit
+ * Roaring bitmap: it stores sorted 16-bit high keys alongside the container
+ * pointers and type codes associated with each key.
+ *
+ * In effect, it is the directory that maps each populated 16-bit chunk of the
+ * 32-bit value space to the container holding that chunk's low 16-bit values.
+ * The functions in this header handle allocation, lookup, insertion,
+ * replacement, copying, serialization support, and structural updates on that
+ * directory.
+ */
 #ifndef INCLUDE_ROARING_ARRAY_H
 #define INCLUDE_ROARING_ARRAY_H
 
@@ -7891,7 +8702,7 @@ void roaring_aligned_free(void*);
 #include <stdbool.h>
 #include <stdint.h>
 
-#line 10 "submodules/CRoaring/include/roaring/roaring_array.h"
+#line 24 "submodules/CRoaring/include/roaring/roaring_array.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -8132,14 +8943,25 @@ bool ra_has_run_container(const roaring_array_t *ra);
 uint32_t ra_portable_header_size(const roaring_array_t *ra);
 
 /**
+ * Size of the header when serializing "num_containers" containers.
+ * "hasrun" should be true if at least one of them is a run container.
+ */
+uint32_t ra_portable_header_size_from_counts(int32_t num_containers,
+                                             bool hasrun);
+
+/**
  * If the container at the index i is share, unshare it (creating a local
  * copy if needed).
  */
 static inline void ra_unshare_container_at_index(roaring_array_t *ra,
                                                  uint16_t i) {
     assert(i < ra->size);
-    ra->containers[i] =
-        get_writable_copy_if_shared(ra->containers[i], &ra->typecodes[i]);
+    // Write only if needed: this is called for each inserted value, and the
+    // caller loads the container pointer again right after.
+    if (ra->typecodes[i] == SHARED_CONTAINER_TYPE) {
+        ra->containers[i] =
+            get_writable_copy_if_shared(ra->containers[i], &ra->typecodes[i]);
+    }
 }
 
 /**
@@ -8191,15 +9013,15 @@ void ra_shift_tail(roaring_array_t *ra, int32_t count, int32_t distance);
 // /include/roaring/roaring_version.h automatically generated by release.py, do not change by hand
 #ifndef ROARING_INCLUDE_ROARING_VERSION
 #define ROARING_INCLUDE_ROARING_VERSION
-#define ROARING_VERSION "4.5.0"
+#define ROARING_VERSION "5.8.2"
 enum {
-    ROARING_VERSION_MAJOR = 4,
-    ROARING_VERSION_MINOR = 5,
-    ROARING_VERSION_REVISION = 0
+    ROARING_VERSION_MAJOR = 5,
+    ROARING_VERSION_MINOR = 8,
+    ROARING_VERSION_REVISION = 2
 };
 #endif // ROARING_INCLUDE_ROARING_VERSION
 // clang-format on
-#line 21 "submodules/CRoaring/include/roaring/roaring.h"
+#line 32 "submodules/CRoaring/include/roaring/roaring.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -8366,7 +9188,7 @@ roaring_bitmap_t *roaring_bitmap_copy(const roaring_bitmap_t *r);
 /**
  * Copies a bitmap from src to dest. It is assumed that the pointer dest
  * is to an already allocated bitmap. The content of the dest bitmap is
- * freed/deleted.
+ * freed/deleted. dest == src leaves it unchanged.
  *
  * It might be preferable and simpler to call roaring_bitmap_copy except
  * that roaring_bitmap_overwrite can save on memory allocations.
@@ -8410,6 +9232,7 @@ bool roaring_bitmap_intersect(const roaring_bitmap_t *r1,
 
 /**
  * Check whether a bitmap and an open range intersect.
+ * Values of y beyond UINT32_MAX + 1 are treated as UINT32_MAX + 1.
  */
 bool roaring_bitmap_intersect_with_range(const roaring_bitmap_t *bm, uint64_t x,
                                          uint64_t y);
@@ -8461,7 +9284,7 @@ roaring_bitmap_t *roaring_bitmap_or(const roaring_bitmap_t *r1,
 
 /**
  * Inplace version of `roaring_bitmap_or(), modifies r1.
- * TODO: decide whether r1 == r2 ok
+ * r1 == r2 is allowed.
  */
 void roaring_bitmap_or_inplace(roaring_bitmap_t *r1,
                                const roaring_bitmap_t *r2);
@@ -8492,7 +9315,7 @@ roaring_bitmap_t *roaring_bitmap_xor(const roaring_bitmap_t *r1,
                                      const roaring_bitmap_t *r2);
 
 /**
- * Inplace version of roaring_bitmap_xor, modifies r1, r1 != r2.
+ * Inplace version of roaring_bitmap_xor, modifies r1 (emptied when r1 == r2).
  */
 void roaring_bitmap_xor_inplace(roaring_bitmap_t *r1,
                                 const roaring_bitmap_t *r2);
@@ -8514,7 +9337,8 @@ roaring_bitmap_t *roaring_bitmap_andnot(const roaring_bitmap_t *r1,
                                         const roaring_bitmap_t *r2);
 
 /**
- * Inplace version of roaring_bitmap_andnot, modifies r1, r1 != r2.
+ * Inplace version of roaring_bitmap_andnot, modifies r1 (emptied when
+ * r1 == r2).
  */
 void roaring_bitmap_andnot_inplace(roaring_bitmap_t *r1,
                                    const roaring_bitmap_t *r2);
@@ -8600,10 +9424,14 @@ void roaring_bitmap_add_range_closed(roaring_bitmap_t *r, uint32_t min,
 
 /**
  * Add all values in range [min, max)
+ * Values of max beyond UINT32_MAX + 1 are treated as UINT32_MAX + 1.
  */
 inline void roaring_bitmap_add_range(roaring_bitmap_t *r, uint64_t min,
                                      uint64_t max) {
-    if (max <= min || min > (uint64_t)UINT32_MAX + 1) {
+    if (max > (uint64_t)UINT32_MAX + 1) {
+        max = (uint64_t)UINT32_MAX + 1;
+    }
+    if (max <= min) {
         return;
     }
     roaring_bitmap_add_range_closed(r, (uint32_t)min, (uint32_t)(max - 1));
@@ -8622,10 +9450,14 @@ void roaring_bitmap_remove_range_closed(roaring_bitmap_t *r, uint32_t min,
 
 /**
  * Remove all values in range [min, max)
+ * Values of max beyond UINT32_MAX + 1 are treated as UINT32_MAX + 1.
  */
 inline void roaring_bitmap_remove_range(roaring_bitmap_t *r, uint64_t min,
                                         uint64_t max) {
-    if (max <= min || min > (uint64_t)UINT32_MAX + 1) {
+    if (max > (uint64_t)UINT32_MAX + 1) {
+        max = (uint64_t)UINT32_MAX + 1;
+    }
+    if (max <= min) {
         return;
     }
     roaring_bitmap_remove_range_closed(r, (uint32_t)min, (uint32_t)(max - 1));
@@ -8671,6 +9503,7 @@ inline bool roaring_bitmap_contains(const roaring_bitmap_t *r, uint32_t val) {
 /**
  * Check whether a range of values from range_start (included)
  * to range_end (excluded) is present
+ * Values of range_end beyond UINT32_MAX + 1 are treated as UINT32_MAX + 1.
  */
 bool roaring_bitmap_contains_range(const roaring_bitmap_t *r,
                                    uint64_t range_start, uint64_t range_end);
@@ -8709,6 +9542,7 @@ uint64_t roaring_bitmap_get_cardinality(const roaring_bitmap_t *r);
 
 /**
  * Returns the number of elements in the range [range_start, range_end).
+ * Values of range_end beyond UINT32_MAX + 1 are treated as UINT32_MAX + 1.
  */
 uint64_t roaring_bitmap_range_cardinality(const roaring_bitmap_t *r,
                                           uint64_t range_start,
@@ -8760,6 +9594,55 @@ void roaring_bitmap_to_uint32_array(const roaring_bitmap_t *r, uint32_t *ans);
 bool roaring_bitmap_to_bitset(const roaring_bitmap_t *r, bitset_t *bitset);
 
 /**
+ * Create a bitmap from a bitset: the bitmap contains the value i if and only
+ * if bit i of the bitset is set. This is the reverse of
+ * roaring_bitmap_to_bitset. The bitset is not modified, and the bitmap does not
+ * refer to its memory.
+ *
+ *   roaring_bitmap_t *r = roaring_bitmap_from_bitset(bitset);
+ *   // on failure, r is NULL
+ *   roaring_bitmap_free(r);
+ *
+ * If you have an array of 64-bit words rather than a bitset_t, you can wrap it
+ * without copying it. Value 64 * k + i is bit i (that is,
+ * words[k] & (UINT64_C(1) << i)) of words[k]:
+ *
+ *   bitset_t view;
+ *   view.array = words;
+ *   view.arraysize = n_words;
+ *   view.capacity = n_words;
+ *   roaring_bitmap_t *r = roaring_bitmap_from_bitset(&view);
+ *
+ * Do not call bitset_free on such a view, nor a function that may resize it.
+ *
+ * You may want to call roaring_bitmap_run_optimize on the result if the bitset
+ * has long runs of set bits.
+ *
+ * Returns NULL if a memory allocation fails, or if the bitset has a set bit at
+ * position 2^32 or beyond, since such a value does not fit in the bitmap.
+ * The caller is responsible for freeing the result.
+ */
+roaring_bitmap_t *roaring_bitmap_from_bitset(const bitset_t *bitset);
+
+/**
+ * Writes the values of the bitmap in a range of 64-bit words, from
+ * 64 * first_word (included) to 64 * (first_word + n_words) (excluded), as a
+ * bitset in `words`: value 64 * (first_word + k) + i, if present, sets bit i
+ * of words[k]. All n_words words are written (the caller does not need to zero
+ * them). The cost is proportional to n_words plus the number of values and
+ * runs in the range, not to the size of the bitmap.
+ *
+ * first_word + n_words must be at most 2^26 (that is, 2^32 / 64).
+ *
+ *   uint64_t words[16];
+ *   // values 1024 to 2047, value 1024 + 64 * k + i in bit i of words[k]
+ *   roaring_bitmap_word_range_to_bitset(mybitmap, 16, 16, words);
+ */
+void roaring_bitmap_word_range_to_bitset(const roaring_bitmap_t *r,
+                                         uint32_t first_word, uint32_t n_words,
+                                         uint64_t *words);
+
+/**
  * Convert the bitmap to a sorted array from `offset` by `limit`, output in
  * `ans`.
  *
@@ -8786,6 +9669,14 @@ bool roaring_bitmap_remove_run_compression(roaring_bitmap_t *r);
  * Convert array and bitmap containers to run containers when it is more
  * efficient; also convert from run containers when more space efficient.
  *
+ * Adding or removing single values (for example with roaring_bitmap_add or
+ * roaring_bitmap_remove) does not convert a run container back to an array or
+ * bitmap container when its runs stop being the most compact encoding. Such a
+ * container can then use more memory and serialized space than needed: in the
+ * worst case, the runs of one 65536-value chunk can take about 128 KiB where a
+ * bitmap container takes 8 KiB. Calling this function again after such
+ * modifications recovers that space.
+ *
  * Returns true if the result has at least one run container.
  * Additional savings might be possible by calling `shrinkToFit()`.
  */
@@ -8794,6 +9685,7 @@ bool roaring_bitmap_run_optimize(roaring_bitmap_t *r);
 /**
  * If needed, reallocate memory to shrink the memory usage.
  * Returns the number of bytes saved.
+ * Containers shared with other copy-on-write bitmaps are skipped.
  */
 size_t roaring_bitmap_shrink_to_fit(roaring_bitmap_t *r);
 
@@ -8807,10 +9699,6 @@ size_t roaring_bitmap_shrink_to_fit(roaring_bitmap_t *r);
  *
  * Returns how many bytes written, should be `roaring_bitmap_size_in_bytes(r)`.
  *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
- *
  * When serializing data to a file, we recommend that you also use
  * checksums so that, at deserialization, you can be confident
  * that you are recovering the correct data.
@@ -8823,27 +9711,34 @@ size_t roaring_bitmap_serialize(const roaring_bitmap_t *r, char *buf);
  * (See `roaring_bitmap_portable_deserialize()` if you want a format that's
  * compatible with Java and Go implementations).
  *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
- *
  * The returned pointer may be NULL in case of errors.
  */
 roaring_bitmap_t *roaring_bitmap_deserialize(const void *buf);
 
 /**
+ * Load a bitmap from a serialized buffer safely (reading up to maxbytes).
+ *
  * Use with `roaring_bitmap_serialize()`.
  *
  * (See `roaring_bitmap_portable_deserialize_safe()` if you want a format that's
  * compatible with Java and Go implementations).
  *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
- *
  * The difference with `roaring_bitmap_deserialize()` is that this function
- * checks that the input buffer is a valid bitmap.  If the buffer is too small,
- * NULL is returned.
+ * is guaranteed to not read beyond the provided buffer. If the buffer is too
+ * small, NULL is returned.
+ *
+ * The function itself is safe in the sense that it will not cause buffer
+ * overflows: it will not read beyond the scope of the provided buffer
+ * (buf,maxbytes).
+ *
+ * However, for correct operations, it is assumed that the bitmap
+ * read was once serialized from a valid bitmap (i.e., it follows the format
+ * specification). If you provided an incorrect input (garbage), then the bitmap
+ * read may not be in a valid state and following operations may not lead to
+ * sensible results (using it may cause crashes, or it may just give incoherent
+ * answers). You can call roaring_bitmap_internal_validate to check the validity
+ * of the bitmap if the source is untrusted. Only after calling
+ * roaring_bitmap_internal_validate is the bitmap considered safe for use.
  *
  * The returned pointer may be NULL in case of errors.
  */
@@ -8862,14 +9757,19 @@ size_t roaring_bitmap_size_in_bytes(const roaring_bitmap_t *r);
  *
  * This function is unsafe in the sense that if there is no valid serialized
  * bitmap at the pointer, then many bytes could be read, possibly causing a
- * buffer overflow.  See also roaring_bitmap_portable_deserialize_safe().
+ * buffer overflow. In other words, this routine assumes that `buf` points to a
+ * complete, correctly formatted serialized bitmap and does not take a buffer
+ * length argument that would let it enforce a read bound.
+ *
+ * Use this function only when the input buffer is already trusted, for example
+ * because it comes from memory that was previously filled by
+ * `roaring_bitmap_portable_serialize()` and whose size is known by some other
+ * means. If the source is untrusted, truncated, or otherwise not guaranteed to
+ * contain a valid serialized bitmap, prefer
+ * `roaring_bitmap_portable_deserialize_safe()`.
  *
  * This is meant to be compatible with the Java and Go versions:
  * https://github.com/RoaringBitmap/RoaringFormatSpec
- *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
  *
  * The returned pointer may be NULL in case of errors.
  */
@@ -8904,10 +9804,6 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize(const char *buf);
  * corresponds to the serialized bitmap. The CRoaring library does not provide
  * checksumming.
  *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
- *
  * The returned pointer may be NULL in case of errors.
  */
 roaring_bitmap_t *roaring_bitmap_portable_deserialize_safe(const char *buf,
@@ -8921,17 +9817,21 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize_safe(const char *buf,
  * Bitmap must be freed as usual, by calling roaring_bitmap_free().
  * Underlying buffer must not be freed or modified while it backs any bitmaps.
  *
- * The function is unsafe in the following ways:
- * 1) It may execute unaligned memory accesses.
- * 2) A buffer overflow may occur if buf does not point to a valid serialized
- *    bitmap.
+ * The function is unsafe: a buffer overflow may occur if buf does not point to
+ * a valid serialized bitmap.
+ *
+ * Container payloads are used where they sit in the buffer, so they may be
+ * unaligned whatever the alignment of buf. Every access path is either SIMD
+ * with unaligned loads or marked `CROARING_ALLOW_UNALIGNED`.
  *
  * This is meant to be compatible with the Java and Go versions:
  * https://github.com/RoaringBitmap/RoaringFormatSpec
  *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
+ * Returns NULL on a big-endian system (e.g., a mainframe IBM s390x). The
+ * portable format is little-endian on every host, and this function uses the
+ * container payloads where they sit rather than converting them, so there is
+ * no correct in-place view of them there. Use
+ * `roaring_bitmap_portable_deserialize_safe()`, which converts as it copies.
  *
  * The returned pointer may be NULL in case of errors.
  */
@@ -8946,6 +9846,54 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize_frozen(const char *buf);
  */
 size_t roaring_bitmap_portable_deserialize_size(const char *buf,
                                                 size_t maxbytes);
+
+/**
+ * Inplace version of `roaring_bitmap_or` where the second bitmap is serialized
+ * in the portable format: it is used from the buffer, without creating a
+ * bitmap (except on big-endian systems, and on systems that may not support
+ * unaligned reads). It modifies r.
+ *
+ * Returns the number of bytes read (at most maxbytes). Returns 0 if the buffer
+ * does not contain a valid bitmap: r is then unchanged.
+ *
+ * Unlike with `roaring_bitmap_portable_deserialize_safe()`, there is no need to
+ * call `roaring_bitmap_internal_validate()` if the source is untrusted: the
+ * whole content is validated before r is modified. The accepted inputs are the
+ * ones for which `roaring_bitmap_portable_deserialize_safe()` followed by
+ * `roaring_bitmap_internal_validate()` succeeds.
+ *
+ * The buffer needs no particular alignment, it is not modified, and r does not
+ * refer to it after the call.
+ */
+size_t roaring_bitmap_portable_or_inplace(roaring_bitmap_t *r, const char *buf,
+                                          size_t maxbytes);
+
+/**
+ * Inplace version of `roaring_bitmap_and` where the second bitmap is serialized
+ * in the portable format. It modifies r. See
+ * `roaring_bitmap_portable_or_inplace()`: the accepted inputs, the returned
+ * value and the guarantees are the same.
+ */
+size_t roaring_bitmap_portable_and_inplace(roaring_bitmap_t *r, const char *buf,
+                                           size_t maxbytes);
+
+/**
+ * Inplace version of `roaring_bitmap_andnot` where the second bitmap is
+ * serialized in the portable format. It modifies r. See
+ * `roaring_bitmap_portable_or_inplace()`: the accepted inputs, the returned
+ * value and the guarantees are the same.
+ */
+size_t roaring_bitmap_portable_andnot_inplace(roaring_bitmap_t *r,
+                                              const char *buf, size_t maxbytes);
+
+/**
+ * Inplace version of `roaring_bitmap_xor` where the second bitmap is serialized
+ * in the portable format. It modifies r. See
+ * `roaring_bitmap_portable_or_inplace()`: the accepted inputs, the returned
+ * value and the guarantees are the same.
+ */
+size_t roaring_bitmap_portable_xor_inplace(roaring_bitmap_t *r, const char *buf,
+                                           size_t maxbytes);
 
 /**
  * How many bytes are required to serialize this bitmap.
@@ -8964,10 +9912,6 @@ size_t roaring_bitmap_portable_size_in_bytes(const roaring_bitmap_t *r);
  *
  * This is meant to be compatible with the Java and Go versions:
  * https://github.com/RoaringBitmap/RoaringFormatSpec
- *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
  *
  * When serializing data to a file, we recommend that you also use
  * checksums so that, at deserialization, you can be confident
@@ -9005,7 +9949,8 @@ size_t roaring_bitmap_frozen_size_in_bytes(const roaring_bitmap_t *r);
  *
  * This function is endian-sensitive. If you have a big-endian system (e.g., a
  * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
+ * compatible with little-endian systems. This is not a bug, it is by design,
+ *since the format imitates C memory layout
  *
  * When serializing data to a file, we recommend that you also use
  * checksums so that, at deserialization, you can be confident
@@ -9026,7 +9971,8 @@ void roaring_bitmap_frozen_serialize(const roaring_bitmap_t *r, char *buf);
  *
  * This function is endian-sensitive. If you have a big-endian system (e.g., a
  * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
+ * compatible with little-endian systems. This is not a bug, it is by design,
+ *since the format imitates C memory layout of roaring_bitmap_t.
  */
 const roaring_bitmap_t *roaring_bitmap_frozen_view(const char *buf,
                                                    size_t length);
@@ -9047,6 +9993,16 @@ const roaring_bitmap_t *roaring_bitmap_frozen_view(const char *buf,
 bool roaring_iterate(const roaring_bitmap_t *r, roaring_iterator iterator,
                      void *ptr);
 
+/**
+ * Like `roaring_iterate`, but the 32-bit values are widened to 64 bits by
+ * adding `high_bits` (shifted into the upper 32 bits) before being passed to
+ * the iterator. This is used to build 64-bit iteration on top of 32-bit
+ * bitmaps. `ptr` (can be NULL) is forwarded as the second argument of each
+ * call.
+ *
+ * Returns true if the iterator returned true throughout (so that all values
+ * were necessarily visited).
+ */
 bool roaring_iterate64(const roaring_bitmap_t *r, roaring_iterator64 iterator,
                        uint64_t high_bits, void *ptr);
 
@@ -9094,6 +10050,7 @@ roaring_bitmap_t *roaring_bitmap_lazy_or(const roaring_bitmap_t *r1,
  * (For expert users who seek high performance.)
  *
  * Inplace version of roaring_bitmap_lazy_or, modifies r1.
+ * r1 == r2 is allowed.
  *
  * `bitsetconversion` is a flag which determines whether container-container
  * operations force a bitset conversion.
@@ -9129,7 +10086,8 @@ roaring_bitmap_t *roaring_bitmap_lazy_xor(const roaring_bitmap_t *r1,
 /**
  * (For expert users who seek high performance.)
  *
- * Inplace version of roaring_bitmap_lazy_xor, modifies r1. r1 != r2
+ * Inplace version of roaring_bitmap_lazy_xor, modifies r1 (emptied when
+ * r1 == r2).
  */
 void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *r1,
                                      const roaring_bitmap_t *r2);
@@ -9138,6 +10096,7 @@ void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *r1,
  * Compute the negation of the bitmap in the interval [range_start, range_end).
  * The number of negated values is range_end - range_start.
  * Areas outside the range are passed through unchanged.
+ * Values of range_end beyond UINT32_MAX + 1 are treated as UINT32_MAX + 1.
  * The returned pointer may be NULL in case of errors.
  */
 roaring_bitmap_t *roaring_bitmap_flip(const roaring_bitmap_t *r1,
@@ -9157,6 +10116,7 @@ roaring_bitmap_t *roaring_bitmap_flip_closed(const roaring_bitmap_t *x1,
  * interval: [range_start, range_end). The number of negated values is
  * range_end - range_start.
  * Areas outside the range are passed through unchanged.
+ * Values of range_end beyond UINT32_MAX + 1 are treated as UINT32_MAX + 1.
  */
 void roaring_bitmap_flip_inplace(roaring_bitmap_t *r1, uint64_t range_start,
                                  uint64_t range_end);
@@ -9420,6 +10380,23 @@ CROARING_DEPRECATED static inline uint32_t roaring_read_uint32_iterator(
 }
 
 /**
+ * Reads previous ${count} values from iterator into user-supplied ${buf}.
+ * Returns the number of read elements.
+ * This number can be smaller than ${count}, which means that iterator is
+ * drained.
+ *
+ * Values are written in descending order: buf[0] is the highest (current)
+ * value, buf[ret-1] is the lowest value read.
+ *
+ * This function satisfies semantics of reverse iteration and can be used
+ * together with other iterator functions.
+ *  - first value is copied from ${it}->current_value
+ *  - after function returns, iterator is positioned at the previous element
+ */
+uint32_t roaring_uint32_iterator_read_backward(roaring_uint32_iterator_t *it,
+                                               uint32_t *buf, uint32_t count);
+
+/**
  * Skip the next ${count} values from iterator.
  * Returns the number of values actually skipped.
  * The number can be smaller than ${count}, which means that iterator is
@@ -9442,6 +10419,60 @@ uint32_t roaring_uint32_iterator_skip(roaring_uint32_iterator_t *it,
  */
 uint32_t roaring_uint32_iterator_skip_backward(roaring_uint32_iterator_t *it,
                                                uint32_t count);
+
+typedef struct roaring_uint32_range_closed_s {
+    uint32_t min;
+    uint32_t max;
+} roaring_uint32_range_closed_t;
+
+/**
+ * Reads next ${count} ranges from iterator into user-supplied ${buf}.
+ * A range is defined as a maximal interval of consecutive values.
+ * For example, the set {1,2,3,5,6} contains two ranges: [1..3] and [5..6].
+ * Each range is represented as a struct {min,max}, both endpoints included.
+ * Consecutive values that span internal container boundaries are merged into
+ * a single range.
+ *
+ * Returns the number of read ranges.
+ * This number can be smaller than ${count}, which means that the iterator is
+ * drained.
+ *
+ * This function satisfies the semantics of iteration and can be used together
+ * with other iterator functions.
+ *  - first range will start with ${it}->current_value
+ *  - after the function returns, the iterator is positioned at the next element
+ *    after the end of the last returned range, or ${it}->has_value is false if
+ *    the bitmap is exhausted.
+ */
+size_t roaring_uint32_iterator_read_ranges(roaring_uint32_iterator_t *it,
+                                           roaring_uint32_range_closed_t *buf,
+                                           size_t count);
+
+/**
+ * Reads previous ${count} ranges from iterator into user-supplied ${buf}.
+ * A range is defined as a maximal interval of consecutive values.
+ * For example, the set {1,2,3,5,6} contains two ranges: [1..3] and [5..6].
+ * Each range is represented as a struct {min,max}, both endpoints included.
+ * Consecutive values that span internal container boundaries are merged into
+ * a single range.
+ *
+ * Returns the number of read ranges.
+ * This number can be smaller than ${count}, which means that the iterator is
+ * drained.
+ *
+ * Ranges are returned in reverse order, e.g. the first range returned is the
+ * highest range (ending at the current value)
+ *
+ * This function satisfies the semantics of reverse iteration and can be used
+ * together with other iterator functions.
+ *  - first range will end with ${it}->current_value
+ *  - after the function returns, the iterator is positioned at the element
+ *    before the beginning of the last returned range, or ${it}->has_value is
+ *    false if the bitmap is exhausted.
+ */
+size_t roaring_uint32_iterator_read_prev_ranges(
+    roaring_uint32_iterator_t *it, roaring_uint32_range_closed_t *buf,
+    size_t count);
 
 #ifdef __cplusplus
 }
@@ -9472,6 +10503,15 @@ using namespace ::roaring::api;
 // prefer to avoid having our users include roaring64.h
 // in addition to roaring.h.
 #line 1 "submodules/CRoaring/include/roaring/roaring64.h"
+/*
+ * roaring64.h
+ *
+ * This file declares the 64-bit Roaring bitmap API. A roaring64 bitmap stores
+ * sets of 64-bit unsigned integers by partitioning the value space by high
+ * bits and using Roaring containers for the lower bits inside each partition.
+ * This keeps the structure compact while preserving fast membership tests,
+ * insertions, iteration, and set operations over large sparse integer sets.
+ */
 #ifndef ROARING64_H
 #define ROARING64_H
 
@@ -9479,7 +10519,7 @@ using namespace ::roaring::api;
 #include <stddef.h>
 #include <stdint.h>
 
-#line 12 "submodules/CRoaring/include/roaring/roaring64.h"
+#line 21 "submodules/CRoaring/include/roaring/roaring64.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -9487,9 +10527,24 @@ namespace roaring {
 namespace api {
 #endif
 
+/** An opaque 64-bit Roaring bitmap. Create one with `roaring64_bitmap_create()`
+ * and release it with `roaring64_bitmap_free()`. */
 typedef struct roaring64_bitmap_s roaring64_bitmap_t;
+/** Internal leaf type, exposed only for use inside `roaring64_bulk_context_t`.
+ * Callers should treat it as opaque. */
 typedef uint64_t roaring64_leaf_t;
+/** An opaque iterator over a 64-bit bitmap. See `roaring64_iterator_create()`.
+ */
 typedef struct roaring64_iterator_s roaring64_iterator_t;
+
+/** The leading members of `roaring64_iterator_t`, so that
+ * `roaring64_iterator_value()` and `roaring64_iterator_has_value()` can be
+ * read without a call. The iterator itself stays opaque; do not declare one of
+ * these, and do not rely on the layout beyond these two members. */
+typedef struct roaring64_iterator_public_s {
+    uint64_t value;
+    bool has_value;
+} roaring64_iterator_public_t;
 
 /**
  * A bit of context usable with `roaring64_bitmap_*_bulk()` functions.
@@ -9518,8 +10573,25 @@ void roaring64_bitmap_free(roaring64_bitmap_t *r);
 /**
  * Returns a copy of a bitmap.
  * The returned pointer may be NULL in case of errors.
+ *
+ * The copy may keep some of the free space that removals left in `r`; call
+ * `roaring64_bitmap_shrink_to_fit` on it for a compact bitmap.
  */
 roaring64_bitmap_t *roaring64_bitmap_copy(const roaring64_bitmap_t *r);
+
+/**
+ * Copies a bitmap from src to dest. It is assumed that the pointer dest
+ * is to an already allocated bitmap. The content of the dest bitmap is
+ * freed/deleted. dest == src leaves it unchanged.
+ *
+ * It might be preferable and simpler to call roaring64_bitmap_copy except
+ * that roaring64_bitmap_overwrite can save on memory allocations.
+ *
+ * As with roaring64_bitmap_copy, dest may keep some of the free space that
+ * removals left in src.
+ */
+void roaring64_bitmap_overwrite(roaring64_bitmap_t *dest,
+                                const roaring64_bitmap_t *src);
 
 /**
  * Creates a new bitmap of a pointer to N 64-bit integers.
@@ -9568,6 +10640,7 @@ roaring64_bitmap_t *roaring64_bitmap_of_ptr(size_t n_args,
 
 /**
  * Create a new bitmap by moving containers from a 32 bit roaring bitmap.
+ * Containers shared with other copy-on-write bitmaps are copied.
  *
  * After calling this function, the original bitmap will be empty, and the
  * returned bitmap will contain all the values from the original bitmap.
@@ -9702,6 +10775,12 @@ bool roaring64_bitmap_contains_range(const roaring64_bitmap_t *r, uint64_t min,
                                      uint64_t max);
 
 /**
+ * Returns true if all values in the range [min, max] are present.
+ */
+bool roaring64_bitmap_contains_range_closed(const roaring64_bitmap_t *r,
+                                            uint64_t min, uint64_t max);
+
+/**
  * Check if an item is present using context from a previous insert or search
  * for faster search.
  *
@@ -9782,6 +10861,23 @@ uint64_t roaring64_bitmap_minimum(const roaring64_bitmap_t *r);
 uint64_t roaring64_bitmap_maximum(const roaring64_bitmap_t *r);
 
 /**
+ * Remove run-length encoding even when it is more space efficient.
+ * Return whether a change was applied.
+ */
+bool roaring64_bitmap_remove_run_compression(roaring64_bitmap_t *r);
+
+/**
+ * Convert array and bitmap containers to run containers when it is more
+ * efficient; also convert from run containers when more space efficient.
+ *
+ * Adding or removing single values (for example with roaring64_bitmap_add or
+ * roaring64_bitmap_remove) does not convert a run container back to an array or
+ * bitmap container when its runs stop being the most compact encoding. Such a
+ * container can then use more memory and serialized space than needed: in the
+ * worst case, the runs of one 65536-value chunk can take about 128 KiB where a
+ * bitmap container takes 8 KiB. Calling this function again after such
+ * modifications recovers that space.
+ *
  * Returns true if the result has at least one run container.
  */
 bool roaring64_bitmap_run_optimize(roaring64_bitmap_t *r);
@@ -9898,7 +10994,8 @@ uint64_t roaring64_bitmap_or_cardinality(const roaring64_bitmap_t *r1,
                                          const roaring64_bitmap_t *r2);
 
 /**
- * In-place version of `roaring64_bitmap_or(), modifies `r1`.
+ * In-place version of `roaring64_bitmap_or(), modifies `r1`. `r1` and `r2`
+ * are allowed to be equal.
  */
 void roaring64_bitmap_or_inplace(roaring64_bitmap_t *r1,
                                  const roaring64_bitmap_t *r2);
@@ -9918,8 +11015,8 @@ uint64_t roaring64_bitmap_xor_cardinality(const roaring64_bitmap_t *r1,
                                           const roaring64_bitmap_t *r2);
 
 /**
- * In-place version of `roaring64_bitmap_xor()`, modifies `r1`. `r1` and `r2`
- * are not allowed to be equal (that would result in an empty bitmap).
+ * In-place version of `roaring64_bitmap_xor()`, modifies `r1` (emptied when
+ * `r1 == r2`).
  */
 void roaring64_bitmap_xor_inplace(roaring64_bitmap_t *r1,
                                   const roaring64_bitmap_t *r2);
@@ -9939,8 +11036,8 @@ uint64_t roaring64_bitmap_andnot_cardinality(const roaring64_bitmap_t *r1,
                                              const roaring64_bitmap_t *r2);
 
 /**
- * In-place version of `roaring64_bitmap_andnot()`, modifies `r1`. `r1` and `r2`
- * are not allowed to be equal (that would result in an empty bitmap).
+ * In-place version of `roaring64_bitmap_andnot()`, modifies `r1` (emptied when
+ * `r1 == r2`).
  */
 void roaring64_bitmap_andnot_inplace(roaring64_bitmap_t *r1,
                                      const roaring64_bitmap_t *r2);
@@ -9978,6 +11075,38 @@ void roaring64_bitmap_flip_inplace(roaring64_bitmap_t *r, uint64_t min,
 void roaring64_bitmap_flip_closed_inplace(roaring64_bitmap_t *r, uint64_t min,
                                           uint64_t max);
 /**
+ * Return a copy of the bitmap with all values shifted by offset.
+ *
+ * If `positive` is true, the shift is added, otherwise subtracted. Values that
+ * overflow or underflow uint64_t are dropped. The caller is responsible for
+ * freeing the returned bitmap.
+ */
+roaring64_bitmap_t *roaring64_bitmap_add_offset_signed(
+    const roaring64_bitmap_t *r, bool positive, uint64_t offset);
+
+/**
+ * Return a copy of the bitmap with all values shifted up by offset.
+ *
+ * Values that overflow or underflow uint64_t are dropped. The caller is
+ * responsible for freeing the returned bitmap.
+ */
+static inline roaring64_bitmap_t *roaring64_bitmap_add_offset(
+    const roaring64_bitmap_t *r, uint64_t offset) {
+    return roaring64_bitmap_add_offset_signed(r, true, offset);
+}
+
+/**
+ * Return a copy of the bitmap with all values shifted down by offset.
+ *
+ * Values that overflow or underflow uint64_t are dropped. The caller is
+ * responsible for freeing the returned bitmap.
+ */
+static inline roaring64_bitmap_t *roaring64_bitmap_sub_offset(
+    const roaring64_bitmap_t *r, uint64_t offset) {
+    return roaring64_bitmap_add_offset_signed(r, false, offset);
+}
+
+/**
  * How many bytes are required to serialize this bitmap.
  *
  * This is meant to be compatible with other languages:
@@ -9994,10 +11123,6 @@ size_t roaring64_bitmap_portable_size_in_bytes(const roaring64_bitmap_t *r);
  *
  * This is meant to be compatible with other languages:
  * https://github.com/RoaringBitmap/RoaringFormatSpec#extension-for-64-bit-implementations
- *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
  *
  * When serializing data to a file, we recommend that you also use
  * checksums so that, at deserialization, you can be confident
@@ -10043,13 +11168,99 @@ size_t roaring64_bitmap_portable_deserialize_size(const char *buf,
  * We also recommend that you use checksums to check that serialized data
  * corresponds to the serialized bitmap. The CRoaring library does not provide
  * checksumming.
- *
- * This function is endian-sensitive. If you have a big-endian system (e.g., a
- * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
  */
 roaring64_bitmap_t *roaring64_bitmap_portable_deserialize_safe(const char *buf,
                                                                size_t maxbytes);
+
+/**
+ * Read a bitmap from a portable serialized buffer as a read-only view of the
+ * container payloads. Headers and the ART index are allocated; bitset/array/run
+ * payloads alias `buf` and are not copied.
+ *
+ * In case of failure, NULL is returned. The function will not read beyond
+ * `maxbytes`.
+ *
+ * The returned bitmap must only be used in a readonly manner. It must be
+ * freed with `roaring64_bitmap_free()`. The backing buffer must outlive the
+ * bitmap and must not be freed or modified while it backs it. Calling any
+ * mutating function on the result is undefined behavior: its container array
+ * and headers live in a single allocation, so growing it would reallocate an
+ * interior pointer.
+ *
+ * The function itself is safe in the sense that it will not read beyond
+ * (buf, maxbytes). However, as with
+ * `roaring64_bitmap_portable_deserialize_safe()`, a bitmap read from garbage
+ * may not be in a valid state, and subsequent operations on it may not lead
+ * to sensible results: array containers must be sorted, and run containers
+ * sorted and non-overlapping, which is guaranteed only when the input came
+ * from a real serialized bitmap.
+ *
+ * If the source is untrusted, you should call
+ * `roaring64_bitmap_internal_validate` on the result before using it. Only
+ * after that is the bitmap considered safe for use. We also recommend
+ * checksumming the serialized data; CRoaring does not provide checksumming.
+ *
+ * Returns NULL on a big-endian system (e.g., a mainframe IBM s390x). The
+ * portable format is little-endian and this function uses the payload bytes
+ * where they sit, so there is no correct in-place view of them there; use
+ * `roaring64_bitmap_portable_deserialize_safe()`, which converts as it copies.
+ *
+ * Container payloads are used where they sit in the buffer, so they may be
+ * unaligned. Every access path is either SIMD with unaligned loads or marked
+ * `CROARING_ALLOW_UNALIGNED`.
+ */
+roaring64_bitmap_t *roaring64_bitmap_portable_deserialize_frozen(
+    const char *buf, size_t maxbytes);
+
+/**
+ * In-place version of `roaring64_bitmap_or` where the second bitmap is
+ * serialized in the portable format: it is used from the buffer, without
+ * copying its content (a temporary bitmap is created on big-endian systems, and
+ * on systems that may not support unaligned reads). It modifies `r`, which must
+ * not be a read-only view.
+ *
+ * Returns the number of bytes read (at most `maxbytes`). Returns 0 if the
+ * buffer does not contain a valid bitmap: `r` is then unchanged.
+ *
+ * Unlike with `roaring64_bitmap_portable_deserialize_safe()`, there is no need
+ * to call `roaring64_bitmap_internal_validate()` if the source is untrusted:
+ * the whole content is validated before `r` is modified. The accepted inputs
+ * are the ones for which `roaring64_bitmap_portable_deserialize_safe()`
+ * followed by `roaring64_bitmap_internal_validate()` succeeds.
+ *
+ * The buffer needs no particular alignment, it is not modified, and `r` does
+ * not refer to it after the call.
+ */
+size_t roaring64_bitmap_portable_or_inplace(roaring64_bitmap_t *r,
+                                            const char *buf, size_t maxbytes);
+
+/**
+ * In-place version of `roaring64_bitmap_and` where the second bitmap is
+ * serialized in the portable format. It modifies `r`. See
+ * `roaring64_bitmap_portable_or_inplace()`: the accepted inputs, the returned
+ * value and the guarantees are the same.
+ */
+size_t roaring64_bitmap_portable_and_inplace(roaring64_bitmap_t *r,
+                                             const char *buf, size_t maxbytes);
+
+/**
+ * In-place version of `roaring64_bitmap_andnot` where the second bitmap is
+ * serialized in the portable format. It modifies `r`. See
+ * `roaring64_bitmap_portable_or_inplace()`: the accepted inputs, the returned
+ * value and the guarantees are the same.
+ */
+size_t roaring64_bitmap_portable_andnot_inplace(roaring64_bitmap_t *r,
+                                                const char *buf,
+                                                size_t maxbytes);
+
+/**
+ * In-place version of `roaring64_bitmap_xor` where the second bitmap is
+ * serialized in the portable format. It modifies `r`. See
+ * `roaring64_bitmap_portable_or_inplace()`: the accepted inputs, the returned
+ * value and the guarantees are the same.
+ */
+size_t roaring64_bitmap_portable_xor_inplace(roaring64_bitmap_t *r,
+                                             const char *buf, size_t maxbytes);
 
 /**
  * Returns the number of bytes required to serialize this bitmap in a "frozen"
@@ -10075,7 +11286,8 @@ size_t roaring64_bitmap_frozen_size_in_bytes(const roaring64_bitmap_t *r);
  *
  * This function is endian-sensitive. If you have a big-endian system (e.g., a
  * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
+ * compatible with little-endian systems. This is not a bug, it is by design,
+ * since the format imitates C memory layout of roaring64_bitmap_t.
  */
 size_t roaring64_bitmap_frozen_serialize(const roaring64_bitmap_t *r,
                                          char *buf);
@@ -10093,7 +11305,8 @@ size_t roaring64_bitmap_frozen_serialize(const roaring64_bitmap_t *r,
  *
  * This function is endian-sensitive. If you have a big-endian system (e.g., a
  * mainframe IBM s390x), the data format is going to be big-endian and not
- * compatible with little-endian systems.
+ * compatible with little-endian systems. This is not a bug, it is by design,
+ * since the format imitates C memory layout of roaring64_bitmap_t.
  */
 roaring64_bitmap_t *roaring64_bitmap_frozen_view(const char *buf,
                                                  size_t maxbytes);
@@ -10174,14 +11387,22 @@ void roaring64_iterator_free(roaring64_iterator_t *it);
 /**
  * Returns true if the iterator currently points to a value. If so, calling
  * `roaring64_iterator_value()` returns the value.
+ *
+ * A pointer to a structure, suitably converted, points to its initial member
+ * (C17 6.7.2.1p15), and `roaring64_iterator_public_t` is the initial member of
+ * `roaring64_iterator_t`, so this reads the field directly.
  */
-bool roaring64_iterator_has_value(const roaring64_iterator_t *it);
+inline bool roaring64_iterator_has_value(const roaring64_iterator_t *it) {
+    return ((const roaring64_iterator_public_t *)it)->has_value;
+}
 
 /**
  * Returns the value the iterator currently points to. Should only be called if
  * `roaring64_iterator_has_value()` returns true.
  */
-uint64_t roaring64_iterator_value(const roaring64_iterator_t *it);
+inline uint64_t roaring64_iterator_value(const roaring64_iterator_t *it) {
+    return ((const roaring64_iterator_public_t *)it)->value;
+}
 
 /**
  * Advance the iterator. If there is a new value, then
@@ -10225,6 +11446,75 @@ bool roaring64_iterator_move_equalorlarger(roaring64_iterator_t *it,
 uint64_t roaring64_iterator_read(roaring64_iterator_t *it, uint64_t *buf,
                                  uint64_t count);
 
+/**
+ * Reads previous ${count} values from iterator into user-supplied ${buf}.
+ * Returns the number of read elements.
+ * This number can be smaller than ${count}, which means that iterator is
+ * drained.
+ *
+ * Values are written in descending order: buf[0] is the highest (current)
+ * value, buf[ret-1] is the lowest value read.
+ *
+ * This function satisfies semantics of reverse iteration and can be used
+ * together with other iterator functions.
+ *  - first value is copied from the current iterator value
+ *  - after function returns, iterator is positioned at the previous element
+ */
+uint64_t roaring64_iterator_read_backward(roaring64_iterator_t *it,
+                                          uint64_t *buf, uint64_t count);
+
+typedef struct roaring64_range_closed_s {
+    uint64_t min;
+    uint64_t max;
+} roaring64_range_closed_t;
+
+/**
+ * Reads next ${count} ranges from iterator into user-supplied ${buf}.
+ * A range is defined as a maximal interval of consecutive values.
+ * For example, the set {1,2,3,5,6} contains two ranges: [1..3] and [5..6].
+ * Each range is represented as a struct {min,max}, both endpoints included.
+ * Consecutive values that span internal container boundaries are merged into
+ * a single range.
+ *
+ * Returns the number of read ranges.
+ * This number can be smaller than ${count}, which means that the iterator is
+ * drained.
+ *
+ * This function can be used together with other iterator functions.
+ *  - first range will start with the current iterator value
+ *  - after the function returns, the iterator is positioned at the next element
+ *    after the end of the last returned range, or has_value is false if
+ *    the bitmap is exhausted.
+ */
+size_t roaring64_iterator_read_ranges(roaring64_iterator_t *it,
+                                      roaring64_range_closed_t *buf,
+                                      size_t count);
+
+/**
+ * Reads previous ${count} ranges from iterator into user-supplied ${buf}.
+ * A range is defined as a maximal interval of consecutive values.
+ * For example, the set {1,2,3,5,6} contains two ranges: [1..3] and [5..6].
+ * Each range is represented as a struct {min,max}, both endpoints included.
+ * Consecutive values that span internal container boundaries are merged into
+ * a single range.
+ *
+ * Returns the number of read ranges.
+ * This number can be smaller than ${count}, which means that the iterator is
+ * drained.
+ *
+ * Ranges are returned in reverse order, e.g. the first range returned is the
+ * highest range (ending at the current value).
+ *
+ * This function can be used together with other iterator functions.
+ *  - first range will end with the current iterator value
+ *  - after the function returns, the iterator is positioned at the element
+ *    before the beginning of the last returned range, or has_value is false if
+ *    the bitmap is exhausted.
+ */
+size_t roaring64_iterator_read_prev_ranges(roaring64_iterator_t *it,
+                                           roaring64_range_closed_t *buf,
+                                           size_t count);
+
 #ifdef __cplusplus
 }  // extern "C"
 }  // namespace roaring
@@ -10233,7 +11523,7 @@ uint64_t roaring64_iterator_read(roaring64_iterator_t *it, uint64_t *buf,
 
 #endif /* ROARING64_H */
 
-#line 1293 "submodules/CRoaring/include/roaring/roaring.h"
+#line 1513 "submodules/CRoaring/include/roaring/roaring.h"
 
 #line 8 "src/cpp/croaring.h"
 
@@ -14104,6 +15394,50 @@ void RoaringBitmap32_deserialize(const v8::FunctionCallbackInfo<v8::Value> & inf
   info.GetReturnValue().Set(info.This());
 }
 
+/**
+ * Combines the bitmap with a bitmap serialized in the portable format, reading it directly from the buffer.
+ * The function op validates the whole content before modifying the bitmap, and returns 0 if it is invalid.
+ */
+template <size_t (*op)(roaring_bitmap_t *, const char *, size_t)>
+void RoaringBitmap32_portableInPlace(const v8::FunctionCallbackInfo<v8::Value> & info) {
+  v8::Isolate * isolate = info.GetIsolate();
+  RoaringBitmap32 * self = ObjectWrap::TryUnwrap<RoaringBitmap32>(info.This(), isolate);
+  if (!self) {
+    return v8utils::throwError(isolate, ERROR_INVALID_OBJECT);
+  }
+  if (self->isFrozen()) {
+    return v8utils::throwError(isolate, ERROR_FROZEN);
+  }
+
+  v8utils::TypedArrayContent<uint8_t> input;
+  if (info.Length() == 0 || !input.set(isolate, info[0])) {
+    return v8utils::throwTypeError(isolate, "Buffer, Uint8Array, ArrayBuffer or SharedArrayBuffer expected");
+  }
+
+  size_t bytesRead = 0;
+  if (input.length != 0 && input.data != nullptr) {
+    if (input.backingStore->IsShared()) {
+      // Another thread could modify the content after it is validated: work on a private copy.
+      void * copy = gcaware_malloc(input.length);
+      if (copy == nullptr) {
+        return v8utils::throwError(isolate, "RoaringBitmap32 failed to allocate memory to copy a shared buffer");
+      }
+      memcpy(copy, input.data, input.length);
+      bytesRead = op(self->roaring, (const char *)copy, input.length);
+      gcaware_free(copy);
+    } else {
+      bytesRead = op(self->roaring, (const char *)input.data, input.length);
+    }
+  }
+
+  if (bytesRead == 0) {
+    return v8utils::throwError(isolate, "RoaringBitmap32 - the buffer does not contain a valid portable bitmap");
+  }
+
+  self->invalidate();
+  info.GetReturnValue().Set(info.This());
+}
+
 void RoaringBitmap32_deserializeAsyncStatic(const v8::FunctionCallbackInfo<v8::Value> & info) {
   v8::Isolate * isolate = info.GetIsolate();
   AddonData * addonData = AddonData::get(info);
@@ -15756,6 +17090,14 @@ void RoaringBitmap32_Init(v8::Local<v8::Object> exports, AddonData * addonData) 
   NODE_SET_PROTOTYPE_METHOD(ctor, "orCardinality", RoaringBitmap32_orCardinality);
   NODE_SET_PROTOTYPE_METHOD(ctor, "orInPlace", RoaringBitmap32_addMany);
   NODE_SET_PROTOTYPE_METHOD(ctor, "pop", RoaringBitmap32_pop);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableAndInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_and_inplace>);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableAndNotInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_andnot_inplace>);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableOrInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_or_inplace>);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableXorInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_xor_inplace>);
   NODE_SET_PROTOTYPE_METHOD(ctor, "rangeCardinality", RoaringBitmap32_rangeCardinality);
   NODE_SET_PROTOTYPE_METHOD(ctor, "rangeUint32Array", RoaringBitmap32_rangeUint32Array);
   NODE_SET_PROTOTYPE_METHOD(ctor, "rank", RoaringBitmap32_rank);
@@ -16170,21 +17512,66 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif  // _MSC_VER == 1938
 #endif  // __clang__
 
+#ifdef __FILC__
+#include <stdfil.h>
+#endif
+
 // We need portability.h to be included first, see
 // https://github.com/RoaringBitmap/CRoaring/issues/394
-#line 65 "submodules/CRoaring/src/isadetection.c"
+#line 69 "submodules/CRoaring/src/isadetection.c"
 #if CROARING_REGULAR_VISUAL_STUDIO
 #include <intrin.h>
-#elif defined(HAVE_GCC_GET_CPUID) && defined(USE_GCC_GET_CPUID)
+#elif CROARING_IS_X64 &&                                            \
+    ((defined(HAVE_GCC_GET_CPUID) && defined(USE_GCC_GET_CPUID)) || \
+     defined(__FILC__))
 #include <cpuid.h>
 #endif  // CROARING_REGULAR_VISUAL_STUDIO
-#line 71 "submodules/CRoaring/src/isadetection.c"
+#line 77 "submodules/CRoaring/src/isadetection.c"
 
 #if CROARING_IS_X64
 #ifndef CROARING_COMPILER_SUPPORTS_AVX512
 #error "CROARING_COMPILER_SUPPORTS_AVX512 needs to be defined."
 #endif  // CROARING_COMPILER_SUPPORTS_AVX512
 #endif
+
+#if CROARING_IS_ARM64 && defined(__linux__)
+#include <sys/auxv.h>
+// The kernel advertises SVE in AT_HWCAP and SVE2 in AT_HWCAP2. Older
+// headers may not define these constants, so we provide the kernel's values
+// (we deliberately do not include <asm/hwcap.h>, which is not available on
+// all toolchains, e.g., musl without linux-headers).
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
+#endif
+#ifndef HWCAP_SVE
+#define HWCAP_SVE (1 << 22)
+#endif
+#ifndef HWCAP2_SVE2
+#define HWCAP2_SVE2 (1 << 1)
+#endif
+#endif  // CROARING_IS_ARM64 && defined(__linux__)
+
+#if CROARING_IS_ARM64 && defined(_WIN32)
+#ifndef _WINDOWS_
+// We avoid including <windows.h> (macro pollution); this matches the
+// declaration in the Windows SDK (BOOL WINAPI
+// IsProcessorFeaturePresent(DWORD)).
+#ifdef __cplusplus
+#define CROARING_EXTERN_C extern "C"
+#else
+#define CROARING_EXTERN_C
+#endif
+CROARING_EXTERN_C __declspec(dllimport) int __stdcall IsProcessorFeaturePresent(
+    unsigned long ProcessorFeature);
+#endif  // _WINDOWS_
+// Only recent Windows SDKs define these processor features.
+#ifndef PF_ARM_SVE_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_SVE_INSTRUCTIONS_AVAILABLE 46
+#endif
+#ifndef PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE 47
+#endif
+#endif  // CROARING_IS_ARM64 && defined(_WIN32)
 
 #ifdef __cplusplus
 extern "C" {
@@ -16206,7 +17593,9 @@ enum croaring_instruction_set {
     CROARING_AVX512VBMI2 = 0x800,
     CROARING_AVX512BITALG = 0x1000,
     CROARING_AVX512VPOPCNTDQ = 0x2000,
-    CROARING_UNINITIALIZED = 0x8000
+    CROARING_SVE = 0x4000,
+    CROARING_UNINITIALIZED = 0x8000,
+    CROARING_SVE2 = 0x10000
 };
 
 #if CROARING_COMPILER_SUPPORTS_AVX512
@@ -16215,7 +17604,7 @@ unsigned int CROARING_AVX512_REQUIRED =
      CROARING_AVX512VBMI2 | CROARING_AVX512BITALG | CROARING_AVX512VPOPCNTDQ);
 #endif
 
-#if defined(__x86_64__) || defined(_M_AMD64)  // x64
+#if CROARING_IS_X64  // x64
 
 static inline void cpuid(uint32_t *eax, uint32_t *ebx, uint32_t *ecx,
                          uint32_t *edx) {
@@ -16226,7 +17615,8 @@ static inline void cpuid(uint32_t *eax, uint32_t *ebx, uint32_t *ecx,
     *ebx = cpu_info[1];
     *ecx = cpu_info[2];
     *edx = cpu_info[3];
-#elif defined(HAVE_GCC_GET_CPUID) && defined(USE_GCC_GET_CPUID)
+#elif (defined(HAVE_GCC_GET_CPUID) && defined(USE_GCC_GET_CPUID)) || \
+    defined(__FILC__)
     uint32_t level = *eax;
     __get_cpuid(level, eax, ebx, ecx, edx);
 #else
@@ -16242,6 +17632,8 @@ static inline void cpuid(uint32_t *eax, uint32_t *ebx, uint32_t *ecx,
 static inline uint64_t xgetbv(void) {
 #if defined(_MSC_VER)
     return _xgetbv(0);
+#elif defined(__FILC__)
+    return zxgetbv();
 #else
     uint32_t xcr0_lo, xcr0_hi;
     __asm__("xgetbv\n\t" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
@@ -16360,7 +17752,41 @@ static inline uint32_t dynamic_croaring_detect_supported_architectures(void) {
 
 #endif  // end SIMD extension detection code
 
-#if defined(__x86_64__) || defined(_M_AMD64)  // x64
+#if CROARING_IS_ARM64
+
+static inline uint32_t dynamic_croaring_detect_supported_architectures(void) {
+    // NEON is mandatory on AArch64.
+    uint32_t host_isa = CROARING_NEON;
+#if defined(__linux__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    if (hwcap & HWCAP_SVE) {
+        host_isa |= CROARING_SVE;
+        // We only claim SVE2 when SVE is also present. Before Linux 6.14, the
+        // kernel set HWCAP2_SVE2 on processors implementing SME(2) but not
+        // SVE, because SVE2 instructions are available in streaming mode. Our
+        // SVE2 code runs in non-streaming mode and needs actual SVE.
+        if (hwcap2 & HWCAP2_SVE2) {
+            host_isa |= CROARING_SVE2;
+        }
+    }
+#elif defined(_WIN32)
+    if (IsProcessorFeaturePresent(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE)) {
+        host_isa |= CROARING_SVE;
+        // As on Linux, require SVE before claiming SVE2.
+        if (IsProcessorFeaturePresent(PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE)) {
+            host_isa |= CROARING_SVE2;
+        }
+    }
+#endif
+    // On other systems (e.g., macOS, where Apple Silicon has no SVE), we only
+    // report NEON.
+    return host_isa;
+}
+
+#endif  // CROARING_IS_ARM64
+
+#if CROARING_IS_X64 || CROARING_IS_ARM64
 
 #if CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_CPP
 static inline uint32_t croaring_detect_supported_architectures(void) {
@@ -16389,6 +17815,24 @@ static inline uint32_t croaring_detect_supported_architectures(void) {
 }
 #endif  // CROARING_C_ATOMIC
 
+#endif  // CROARING_IS_X64 || CROARING_IS_ARM64
+
+// The cached result of croaring_hardware_support(), which threads calling it
+// for the first time all write.
+#if CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_CPP
+typedef std::atomic<int> croaring_atomic_int;
+#define CROARING_SUPPORT_UNKNOWN \
+    { 0xFFFFFFF }  // no copy before C++17
+#elif CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_C
+typedef _Atomic int croaring_atomic_int;
+#define CROARING_SUPPORT_UNKNOWN 0xFFFFFFF
+#else
+typedef int croaring_atomic_int;
+#define CROARING_SUPPORT_UNKNOWN 0xFFFFFFF
+#endif
+
+#if CROARING_IS_X64  // x64
+
 #ifdef ROARING_DISABLE_AVX
 
 int croaring_hardware_support(void) { return 0; }
@@ -16402,11 +17846,7 @@ int croaring_hardware_support(void) {
 #elif defined(__AVX2__)
 
 int croaring_hardware_support(void) {
-    static
-#if CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_C
-        _Atomic
-#endif
-        int support = 0xFFFFFFF;
+    static croaring_atomic_int support = CROARING_SUPPORT_UNKNOWN;
     if (support == 0xFFFFFFF) {
         bool avx512_support = false;
 #if CROARING_COMPILER_SUPPORTS_AVX512
@@ -16422,11 +17862,7 @@ int croaring_hardware_support(void) {
 #else
 
 int croaring_hardware_support(void) {
-    static
-#if CROARING_ATOMIC_IMPL == CROARING_ATOMIC_IMPL_C
-        _Atomic
-#endif
-        int support = 0xFFFFFFF;
+    static croaring_atomic_int support = CROARING_SUPPORT_UNKNOWN;
     if (support == 0xFFFFFFF) {
         bool has_avx2 = (croaring_detect_supported_architectures() &
                          CROARING_AVX2) == CROARING_AVX2;
@@ -16442,7 +17878,21 @@ int croaring_hardware_support(void) {
 }
 #endif
 
-#endif  // defined(__x86_64__) || defined(_M_AMD64) // x64
+#endif  // CROARING_IS_X64 // x64
+
+#if CROARING_IS_ARM64
+
+int croaring_hardware_support(void) {
+    static croaring_atomic_int support = CROARING_SUPPORT_UNKNOWN;
+    if (support == 0xFFFFFFF) {
+        uint32_t isa = croaring_detect_supported_architectures();
+        support = ((isa & CROARING_SVE) ? ROARING_SUPPORTS_SVE : 0) |
+                  ((isa & CROARING_SVE2) ? ROARING_SUPPORTS_SVE2 : 0);
+    }
+    return support;
+}
+
+#endif  // CROARING_IS_ARM64
 #ifdef __cplusplus
 }
 }
@@ -16827,14 +18277,30 @@ static const uint8_t shuffle_mask16[] = {
     0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,   11,
     12,   13,   14,   15};
 
+CROARING_TARGET_AVX2
+/**
+ * Writes the values of v_a that are also in v_b to out and returns their
+ * number. Always stores eight values. Neither vector may contain a zero.
+ */
+static inline size_t intersect_block16(__m128i v_a, __m128i v_b,
+                                       uint16_t *out) {
+    const __m128i res_v = _mm_cmpistrm(
+        v_b, v_a, _SIDD_UWORD_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_BIT_MASK);
+    const int r = _mm_extract_epi32(res_v, 0);
+    const __m128i sm16 = _mm_loadu_si128((const __m128i *)shuffle_mask16 + r);
+    _mm_storeu_si128((__m128i *)out, _mm_shuffle_epi8(v_a, sm16));
+    return _mm_popcnt_u32(r);
+}
+CROARING_UNTARGET_AVX2
+
 /**
  * From Schlegel et al., Fast Sorted-Set Intersection using SIMD Instructions
  * Optimized by D. Lemire on May 3rd 2013
  */
 CROARING_TARGET_AVX2
-int32_t intersect_vector16(const uint16_t *__restrict__ A, size_t s_a,
-                           const uint16_t *__restrict__ B, size_t s_b,
-                           uint16_t *C) {
+CROARING_ALLOW_UNALIGNED
+int32_t intersect_vector16(const uint16_t *A, size_t s_a, const uint16_t *B,
+                           size_t s_b, uint16_t *C) {
     size_t count = 0;
     size_t i_a = 0, i_b = 0;
     const int vectorlength = sizeof(__m128i) / sizeof(uint16_t);
@@ -16866,31 +18332,39 @@ int32_t intersect_vector16(const uint16_t *__restrict__ A, size_t s_a,
                 v_b = _mm_lddqu_si128((__m128i *)&B[i_b]);
             }
         }
-        if ((i_a < st_a) && (i_b < st_b))
+        // No zeros are left, so we can use the faster _mm_cmpistrm.
+        //
+        // On random data, the comparison between a_max and b_max is hard to
+        // predict. With a single loop, how often it is mispredicted depends on
+        // the address of the branch: on some Intel processors, moving the code
+        // by 16 bytes can make the function 1.7 times slower. We have one copy
+        // of the loop body for when A advanced last, and one for when B did, so
+        // that the branch predictor can always tell the two cases apart.
+        if ((i_a < st_a) && (i_b < st_b)) {
             while (true) {
-                const __m128i res_v = _mm_cmpistrm(
-                    v_b, v_a,
-                    _SIDD_UWORD_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_BIT_MASK);
-                const int r = _mm_extract_epi32(res_v, 0);
-                __m128i sm16 =
-                    _mm_loadu_si128((const __m128i *)shuffle_mask16 + r);
-                __m128i p = _mm_shuffle_epi8(v_a, sm16);
-                _mm_storeu_si128((__m128i *)&C[count], p);  // can overflow
-                count += _mm_popcnt_u32(r);
-                const uint16_t a_max = A[i_a + vectorlength - 1];
-                const uint16_t b_max = B[i_b + vectorlength - 1];
-                if (a_max <= b_max) {
-                    i_a += vectorlength;
-                    if (i_a == st_a) break;
-                    v_a = _mm_lddqu_si128((__m128i *)&A[i_a]);
-                }
-                if (b_max <= a_max) {
+                count += intersect_block16(v_a, v_b, &C[count]);
+                uint16_t a_max = A[i_a + vectorlength - 1];
+                uint16_t b_max = B[i_b + vectorlength - 1];
+                while (b_max < a_max) {
                     i_b += vectorlength;
-                    if (i_b == st_b) break;
+                    if (i_b == st_b) goto tail;
+                    v_b = _mm_lddqu_si128((__m128i *)&B[i_b]);
+                    count += intersect_block16(v_a, v_b, &C[count]);
+                    a_max = A[i_a + vectorlength - 1];
+                    b_max = B[i_b + vectorlength - 1];
+                }
+                i_a += vectorlength;
+                if (i_a == st_a) goto tail;
+                v_a = _mm_lddqu_si128((__m128i *)&A[i_a]);
+                if (a_max == b_max) {
+                    i_b += vectorlength;
+                    if (i_b == st_b) goto tail;
                     v_b = _mm_lddqu_si128((__m128i *)&B[i_b]);
                 }
             }
+        }
     }
+tail:
     // intersect the tail using scalar intersection
     while (i_a < s_a && i_b < s_b) {
         uint16_t a = A[i_a];
@@ -16933,8 +18407,9 @@ int array_container_to_uint32_array_vector16(void *vout, const uint16_t *array,
     return outpos;
 }
 
-int32_t intersect_vector16_inplace(uint16_t *__restrict__ A, size_t s_a,
-                                   const uint16_t *__restrict__ B, size_t s_b) {
+CROARING_ALLOW_UNALIGNED
+int32_t intersect_vector16_inplace(uint16_t *A, size_t s_a, const uint16_t *B,
+                                   size_t s_b) {
     size_t count = 0;
     size_t i_a = 0, i_b = 0;
     const int vectorlength = sizeof(__m128i) / sizeof(uint16_t);
@@ -17028,10 +18503,9 @@ int32_t intersect_vector16_inplace(uint16_t *__restrict__ A, size_t s_a,
 CROARING_UNTARGET_AVX2
 
 CROARING_TARGET_AVX2
-int32_t intersect_vector16_cardinality(const uint16_t *__restrict__ A,
-                                       size_t s_a,
-                                       const uint16_t *__restrict__ B,
-                                       size_t s_b) {
+CROARING_ALLOW_UNALIGNED
+int32_t intersect_vector16_cardinality(const uint16_t *A, size_t s_a,
+                                       const uint16_t *B, size_t s_b) {
     size_t count = 0;
     size_t i_a = 0, i_b = 0;
     const int vectorlength = sizeof(__m128i) / sizeof(uint16_t);
@@ -17104,9 +18578,9 @@ CROARING_TARGET_AVX2
 // Warning:
 // This function may not be safe if A == C or B == C.
 /////////
-int32_t difference_vector16(const uint16_t *__restrict__ A, size_t s_a,
-                            const uint16_t *__restrict__ B, size_t s_b,
-                            uint16_t *C) {
+CROARING_ALLOW_UNALIGNED
+int32_t difference_vector16(const uint16_t *A, size_t s_a, const uint16_t *B,
+                            size_t s_b, uint16_t *C) {
     // we handle the degenerate case
     if (s_a == 0) return 0;
     if (s_b == 0) {
@@ -17252,6 +18726,7 @@ CROARING_UNTARGET_AVX2
  * smaller than target1, and so forth.
  * It has logarithmic complexity.
  */
+CROARING_ALLOW_UNALIGNED
 static void binarySearch4(const uint16_t *array, int32_t n, uint16_t target1,
                           uint16_t target2, uint16_t target3, uint16_t target4,
                           int32_t *index1, int32_t *index2, int32_t *index3,
@@ -17283,6 +18758,7 @@ static void binarySearch4(const uint16_t *array, int32_t n, uint16_t target1,
  * smaller than target1, and so forth.
  * It has logarithmic complexity.
  */
+CROARING_ALLOW_UNALIGNED
 static void binarySearch2(const uint16_t *array, int32_t n, uint16_t target1,
                           uint16_t target2, int32_t *index1, int32_t *index2) {
     const uint16_t *base1 = array;
@@ -17304,6 +18780,7 @@ static void binarySearch2(const uint16_t *array, int32_t n, uint16_t target1,
  * and binarySearch2. This approach can be slightly superior to a conventional
  * galloping search in some instances.
  */
+CROARING_ALLOW_UNALIGNED
 int32_t intersect_skewed_uint16(const uint16_t *small, size_t size_s,
                                 const uint16_t *large, size_t size_l,
                                 uint16_t *buffer) {
@@ -17360,6 +18837,7 @@ int32_t intersect_skewed_uint16(const uint16_t *small, size_t size_s,
 }
 
 // TODO: this could be accelerated, possibly, by using binarySearch4 as above.
+CROARING_ALLOW_UNALIGNED
 int32_t intersect_skewed_uint16_cardinality(const uint16_t *small,
                                             size_t size_s,
                                             const uint16_t *large,
@@ -17395,6 +18873,7 @@ int32_t intersect_skewed_uint16_cardinality(const uint16_t *small,
     return (int32_t)pos;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool intersect_skewed_uint16_nonempty(const uint16_t *small, size_t size_s,
                                       const uint16_t *large, size_t size_l) {
     size_t idx_l = 0, idx_s = 0;
@@ -17425,56 +18904,264 @@ bool intersect_skewed_uint16_nonempty(const uint16_t *small, size_t size_s,
 /**
  * Generic intersection function.
  */
-int32_t intersect_uint16(const uint16_t *A, const size_t lenA,
-                         const uint16_t *B, const size_t lenB, uint16_t *out) {
-    const uint16_t *initout = out;
-    if (lenA == 0 || lenB == 0) return 0;
-    const uint16_t *endA = A + lenA;
-    const uint16_t *endB = B + lenB;
-
-    while (1) {
-        while (*A < *B) {
-        SKIP_FIRST_COMPARE:
-            if (++A == endA) return (int32_t)(out - initout);
-        }
-        while (*A > *B) {
-            if (++B == endB) return (int32_t)(out - initout);
-        }
-        if (*A == *B) {
-            *out++ = *A;
-            if (++A == endA || ++B == endB) return (int32_t)(out - initout);
-        } else {
-            goto SKIP_FIRST_COMPARE;
-        }
-    }
-    // return (int32_t)(out - initout);  // NOTREACHED
+// The scalar merges below avoid a data-dependent branch per value: on sets
+// that interleave unpredictably, a branchy merge mispredicts about once per
+// value. While four values remain on each side, they first look for a block
+// of four values to handle at once (all below the other side's current value,
+// or equal to the other side's next four values), which is common and well
+// predicted on clustered data. Otherwise they take four branchless steps.
+CROARING_ALLOW_UNALIGNED
+static inline bool croaring_equal4_uint16(const uint16_t *a,
+                                          const uint16_t *b) {
+    uint64_t x, y;
+    memcpy(&x, a, sizeof(x));
+    memcpy(&y, b, sizeof(y));
+    return x == y;
 }
 
+// The branchless steps carry a dependency from one value to the next,
+// so they cost several cycles per value. When one side is much shorter,
+// or once fewer than four values remain on one side, the merges below
+// instead locate each value of the short side in the long side by
+// galloping and copy the values in between in bulk.
+
+// Returns the first index i in [lo, n) with array[i] >= key, or n.
+CROARING_ALLOW_UNALIGNED
+static inline size_t croaring_gallop_uint16(const uint16_t *array, size_t lo,
+                                            size_t n, uint16_t key) {
+    if (lo >= n || array[lo] >= key) return lo;
+    // Invariant: array[lo] < key, and the answer is in (lo, hi], where
+    // hi == n stands for a value >= key past the end.
+    size_t step = 1, hi = lo + 1;
+    while (hi < n && array[hi] < key) {
+        lo = hi;
+        step <<= 1;
+        hi = lo + step;
+    }
+    if (hi > n) hi = n;
+    size_t len = hi - lo;
+    while (len > 1) {
+        const size_t half = len >> 1;
+        if (array[lo + half] < key) lo += half;
+        len -= half;
+    }
+    return lo + 1;
+}
+
+// Union of a short and a long sorted array. Every write goes to
+// out[pos] with pos <= i + j, where i and j count the values read so
+// far.
+CROARING_ALLOW_UNALIGNED
+static size_t union_skewed_uint16(const uint16_t *small, size_t size_s,
+                                  const uint16_t *large, size_t size_l,
+                                  uint16_t *out) {
+    size_t pos = 0, j = 0;
+    for (size_t i = 0; i < size_s; i++) {
+        const uint16_t v = small[i];
+        const size_t p = croaring_gallop_uint16(large, j, size_l, v);
+        memmove(out + pos, large + j, (p - j) * sizeof(uint16_t));
+        pos += p - j;
+        j = p;
+        out[pos++] = v;
+        j += (j < size_l && large[j] == v);
+    }
+    memmove(out + pos, large + j, (size_l - j) * sizeof(uint16_t));
+    return pos + size_l - j;
+}
+
+// Symmetric difference of a short and a long sorted array.
+CROARING_ALLOW_UNALIGNED
+static int32_t xor_skewed_uint16(const uint16_t *small, size_t size_s,
+                                 const uint16_t *large, size_t size_l,
+                                 uint16_t *out) {
+    size_t pos = 0, j = 0;
+    for (size_t i = 0; i < size_s; i++) {
+        const uint16_t v = small[i];
+        const size_t p = croaring_gallop_uint16(large, j, size_l, v);
+        memcpy(out + pos, large + j, (p - j) * sizeof(uint16_t));
+        pos += p - j;
+        j = p;
+        if (j < size_l && large[j] == v) {
+            j++;
+        } else {
+            out[pos++] = v;
+        }
+    }
+    memcpy(out + pos, large + j, (size_l - j) * sizeof(uint16_t));
+    return (int32_t)(pos + size_l - j);
+}
+
+// a1 minus a short a2. Every write goes to a_out[k..] with k <= i, so
+// a_out may be a1.
+CROARING_ALLOW_UNALIGNED
+static int difference_skewed_small_a2_uint16(const uint16_t *a1, int length1,
+                                             const uint16_t *a2, int length2,
+                                             uint16_t *a_out) {
+    size_t i = 0, k = 0;
+    for (int j = 0; j < length2 && i < (size_t)length1; j++) {
+        const uint16_t v = a2[j];
+        const size_t p = croaring_gallop_uint16(a1, i, (size_t)length1, v);
+        memmove(a_out + k, a1 + i, (p - i) * sizeof(uint16_t));
+        k += p - i;
+        i = p;
+        i += (i < (size_t)length1 && a1[i] == v);
+    }
+    memmove(a_out + k, a1 + i, ((size_t)length1 - i) * sizeof(uint16_t));
+    return (int)(k + (size_t)length1 - i);
+}
+
+// A short a1 minus a2. Every write goes to a_out[k] with k <= i, so
+// a_out may be a1.
+CROARING_ALLOW_UNALIGNED
+static int difference_skewed_small_a1_uint16(const uint16_t *a1, int length1,
+                                             const uint16_t *a2, int length2,
+                                             uint16_t *a_out) {
+    size_t j = 0, k = 0;
+    for (int i = 0; i < length1; i++) {
+        const uint16_t v = a1[i];
+        j = croaring_gallop_uint16(a2, j, (size_t)length2, v);
+        a_out[k] = v;
+        k += (j == (size_t)length2 || a2[j] != v);
+    }
+    return (int)k;
+}
+
+// Intersection of a short and a long sorted array, writing only on a
+// match: every write goes to out[k] with k no larger than the index of
+// the matched value on either side, so out may be either input.
+CROARING_ALLOW_UNALIGNED
+static size_t intersect_tail_uint16(const uint16_t *small, size_t size_s,
+                                    const uint16_t *large, size_t size_l,
+                                    uint16_t *out) {
+    size_t j = 0, k = 0;
+    for (size_t i = 0; i < size_s && j < size_l; i++) {
+        const uint16_t v = small[i];
+        j = croaring_gallop_uint16(large, j, size_l, v);
+        if (j < size_l && large[j] == v) {
+            out[k++] = v;
+            j++;
+        }
+    }
+    return k;
+}
+
+CROARING_ALLOW_UNALIGNED
+static size_t intersect_tail_uint16_cardinality(const uint16_t *small,
+                                                size_t size_s,
+                                                const uint16_t *large,
+                                                size_t size_l) {
+    size_t j = 0, k = 0;
+    for (size_t i = 0; i < size_s && j < size_l; i++) {
+        const uint16_t v = small[i];
+        j = croaring_gallop_uint16(large, j, size_l, v);
+        if (j < size_l && large[j] == v) {
+            k++;
+            j++;
+        }
+    }
+    return k;
+}
+
+CROARING_ALLOW_UNALIGNED
+int32_t intersect_uint16(const uint16_t *A, size_t lenA, const uint16_t *B,
+                         size_t lenB, uint16_t *out) {
+    if (lenA == 0 || lenB == 0) return 0;
+    // Every write goes to out[k..] with k <= i and k <= j, so "out" may be A.
+    // If it is B, swap the inputs, since the values written come from A.
+    if (out == B) {
+        const uint16_t *tmp = A;
+        A = B;
+        B = tmp;
+        size_t tmplen = lenA;
+        lenA = lenB;
+        lenB = tmplen;
+    }
+    size_t i = 0, j = 0, k = 0;
+    while (i + 4 <= lenA && j + 4 <= lenB) {
+        if (A[i + 3] < B[j]) {
+            i += 4;
+        } else if (B[j + 3] < A[i]) {
+            j += 4;
+        } else if (croaring_equal4_uint16(A + i, B + j)) {
+            memmove(out + k, A + i, 4 * sizeof(uint16_t));
+            k += 4;
+            i += 4;
+            j += 4;
+        } else {
+            for (int step = 0; step < 4; step++) {
+                const uint16_t a = A[i], b = B[j];
+                out[k] = a;
+                k += (a == b);
+                i += (a <= b);
+                j += (a >= b);
+            }
+        }
+    }
+    // Fewer than four values remain on one side. If many remain on the
+    // other, gallop rather than step through them one at a time.
+    const size_t remA = lenA - i, remB = lenB - j;
+    if (croaring_skewed_sizes(remA, remB)) {
+        return (int32_t)(k + intersect_tail_uint16(A + i, remA, B + j, remB,
+                                                   out + k));
+    }
+    if (croaring_skewed_sizes(remB, remA)) {
+        return (int32_t)(k + intersect_tail_uint16(B + j, remB, A + i, remA,
+                                                   out + k));
+    }
+    while (i < lenA && j < lenB) {
+        const uint16_t a = A[i], b = B[j];
+        out[k] = a;
+        k += (a == b);
+        i += (a <= b);
+        j += (a >= b);
+    }
+    return (int32_t)k;
+}
+
+CROARING_ALLOW_UNALIGNED
 int32_t intersect_uint16_cardinality(const uint16_t *A, const size_t lenA,
                                      const uint16_t *B, const size_t lenB) {
+    size_t i = 0, j = 0;
     int32_t answer = 0;
-    if (lenA == 0 || lenB == 0) return 0;
-    const uint16_t *endA = A + lenA;
-    const uint16_t *endB = B + lenB;
-
-    while (1) {
-        while (*A < *B) {
-        SKIP_FIRST_COMPARE:
-            if (++A == endA) return answer;
-        }
-        while (*A > *B) {
-            if (++B == endB) return answer;
-        }
-        if (*A == *B) {
-            ++answer;
-            if (++A == endA || ++B == endB) return answer;
+    while (i + 4 <= lenA && j + 4 <= lenB) {
+        if (A[i + 3] < B[j]) {
+            i += 4;
+        } else if (B[j + 3] < A[i]) {
+            j += 4;
+        } else if (croaring_equal4_uint16(A + i, B + j)) {
+            answer += 4;
+            i += 4;
+            j += 4;
         } else {
-            goto SKIP_FIRST_COMPARE;
+            for (int step = 0; step < 4; step++) {
+                const uint16_t a = A[i], b = B[j];
+                answer += (a == b);
+                i += (a <= b);
+                j += (a >= b);
+            }
         }
     }
-    // return answer;  // NOTREACHED
+    // Fewer than four values remain on one side. If many remain on the
+    // other, gallop rather than step through them one at a time.
+    const size_t remA = lenA - i, remB = lenB - j;
+    if (croaring_skewed_sizes(remA, remB)) {
+        return answer + (int32_t)intersect_tail_uint16_cardinality(A + i, remA,
+                                                                   B + j, remB);
+    }
+    if (croaring_skewed_sizes(remB, remA)) {
+        return answer + (int32_t)intersect_tail_uint16_cardinality(B + j, remB,
+                                                                   A + i, remA);
+    }
+    while (i < lenA && j < lenB) {
+        const uint16_t a = A[i], b = B[j];
+        answer += (a == b);
+        i += (a <= b);
+        j += (a >= b);
+    }
+    return answer;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool intersect_uint16_nonempty(const uint16_t *A, const size_t lenA,
                                const uint16_t *B, const size_t lenB) {
     if (lenA == 0 || lenB == 0) return 0;
@@ -17555,42 +19242,58 @@ size_t intersection_uint32_card(const uint32_t *A, const size_t lenA,
 // can one vectorize the computation of the union? (Update: Yes! See
 // union_vector16).
 
+CROARING_ALLOW_UNALIGNED
 size_t union_uint16(const uint16_t *set_1, size_t size_1, const uint16_t *set_2,
                     size_t size_2, uint16_t *buffer) {
+    // Every write goes before buffer + idx_1 + size_2, so buffer may start
+    // size_2 values before set_1 (array_array_container_inplace_union).
+    if (croaring_skewed_sizes(size_1, size_2)) {
+        return union_skewed_uint16(set_1, size_1, set_2, size_2, buffer);
+    }
+    if (croaring_skewed_sizes(size_2, size_1)) {
+        return union_skewed_uint16(set_2, size_2, set_1, size_1, buffer);
+    }
     size_t pos = 0, idx_1 = 0, idx_2 = 0;
-
-    if (0 == size_2) {
-        memmove(buffer, set_1, size_1 * sizeof(uint16_t));
-        return size_1;
-    }
-    if (0 == size_1) {
-        memmove(buffer, set_2, size_2 * sizeof(uint16_t));
-        return size_2;
-    }
-
-    uint16_t val_1 = set_1[idx_1], val_2 = set_2[idx_2];
-
-    while (true) {
-        if (val_1 < val_2) {
-            buffer[pos++] = val_1;
-            ++idx_1;
-            if (idx_1 >= size_1) break;
-            val_1 = set_1[idx_1];
-        } else if (val_2 < val_1) {
-            buffer[pos++] = val_2;
-            ++idx_2;
-            if (idx_2 >= size_2) break;
-            val_2 = set_2[idx_2];
+    while (idx_1 + 4 <= size_1 && idx_2 + 4 <= size_2) {
+        if (set_1[idx_1 + 3] < set_2[idx_2]) {
+            memmove(buffer + pos, set_1 + idx_1, 4 * sizeof(uint16_t));
+            pos += 4;
+            idx_1 += 4;
+        } else if (set_2[idx_2 + 3] < set_1[idx_1]) {
+            memmove(buffer + pos, set_2 + idx_2, 4 * sizeof(uint16_t));
+            pos += 4;
+            idx_2 += 4;
+        } else if (croaring_equal4_uint16(set_1 + idx_1, set_2 + idx_2)) {
+            memmove(buffer + pos, set_1 + idx_1, 4 * sizeof(uint16_t));
+            pos += 4;
+            idx_1 += 4;
+            idx_2 += 4;
         } else {
-            buffer[pos++] = val_1;
-            ++idx_1;
-            ++idx_2;
-            if (idx_1 >= size_1 || idx_2 >= size_2) break;
-            val_1 = set_1[idx_1];
-            val_2 = set_2[idx_2];
+            for (int step = 0; step < 4; step++) {
+                const uint16_t val_1 = set_1[idx_1], val_2 = set_2[idx_2];
+                buffer[pos++] = val_1 < val_2 ? val_1 : val_2;
+                idx_1 += (val_1 <= val_2);
+                idx_2 += (val_1 >= val_2);
+            }
         }
     }
-
+    // Fewer than four values remain on one side. If many remain on the
+    // other, gallop rather than step through them one at a time.
+    const size_t rem_1 = size_1 - idx_1, rem_2 = size_2 - idx_2;
+    if (croaring_skewed_sizes(rem_1, rem_2)) {
+        return pos + union_skewed_uint16(set_1 + idx_1, rem_1, set_2 + idx_2,
+                                         rem_2, buffer + pos);
+    }
+    if (croaring_skewed_sizes(rem_2, rem_1)) {
+        return pos + union_skewed_uint16(set_2 + idx_2, rem_2, set_1 + idx_1,
+                                         rem_1, buffer + pos);
+    }
+    while (idx_1 < size_1 && idx_2 < size_2) {
+        const uint16_t val_1 = set_1[idx_1], val_2 = set_2[idx_2];
+        buffer[pos++] = val_1 < val_2 ? val_1 : val_2;
+        idx_1 += (val_1 <= val_2);
+        idx_2 += (val_1 >= val_2);
+    }
     if (idx_1 < size_1) {
         const size_t n_elems = size_1 - idx_1;
         memmove(buffer + pos, set_1 + idx_1, n_elems * sizeof(uint16_t));
@@ -17600,73 +19303,121 @@ size_t union_uint16(const uint16_t *set_1, size_t size_1, const uint16_t *set_2,
         memmove(buffer + pos, set_2 + idx_2, n_elems * sizeof(uint16_t));
         pos += n_elems;
     }
-
     return pos;
 }
 
+CROARING_ALLOW_UNALIGNED
 int difference_uint16(const uint16_t *a1, int length1, const uint16_t *a2,
                       int length2, uint16_t *a_out) {
-    int out_card = 0;
-    int k1 = 0, k2 = 0;
-    if (length1 == 0) return 0;
-    if (length2 == 0) {
-        if (a1 != a_out) memcpy(a_out, a1, sizeof(uint16_t) * length1);
-        return length1;
+    // Every write goes to a_out[k..] with k <= i, so a_out may be a1.
+    if (croaring_skewed_sizes((size_t)length2, (size_t)length1)) {
+        return difference_skewed_small_a2_uint16(a1, length1, a2, length2,
+                                                 a_out);
     }
-    uint16_t s1 = a1[k1];
-    uint16_t s2 = a2[k2];
-    while (true) {
-        if (s1 < s2) {
-            a_out[out_card++] = s1;
-            ++k1;
-            if (k1 >= length1) {
-                break;
+    if (croaring_skewed_sizes((size_t)length1, (size_t)length2)) {
+        return difference_skewed_small_a1_uint16(a1, length1, a2, length2,
+                                                 a_out);
+    }
+    int i = 0, j = 0, k = 0;
+    while (i + 4 <= length1 && j + 4 <= length2) {
+        if (a1[i + 3] < a2[j]) {
+            memmove(a_out + k, a1 + i, 4 * sizeof(uint16_t));
+            k += 4;
+            i += 4;
+        } else if (a2[j + 3] < a1[i]) {
+            j += 4;
+        } else if (croaring_equal4_uint16(a1 + i, a2 + j)) {
+            i += 4;
+            j += 4;
+        } else {
+            for (int step = 0; step < 4; step++) {
+                const uint16_t a = a1[i], b = a2[j];
+                a_out[k] = a;
+                k += (a < b);
+                i += (a <= b);
+                j += (a >= b);
             }
-            s1 = a1[k1];
-        } else if (s1 == s2) {
-            ++k1;
-            ++k2;
-            if (k1 >= length1) {
-                break;
-            }
-            if (k2 >= length2) {
-                memmove(a_out + out_card, a1 + k1,
-                        sizeof(uint16_t) * (length1 - k1));
-                return out_card + length1 - k1;
-            }
-            s1 = a1[k1];
-            s2 = a2[k2];
-        } else {  // if (val1>val2)
-            ++k2;
-            if (k2 >= length2) {
-                memmove(a_out + out_card, a1 + k1,
-                        sizeof(uint16_t) * (length1 - k1));
-                return out_card + length1 - k1;
-            }
-            s2 = a2[k2];
         }
     }
-    return out_card;
+    // Fewer than four values remain on one side. If many remain on the
+    // other, gallop rather than step through them one at a time.
+    const int rem_1 = length1 - i, rem_2 = length2 - j;
+    if (croaring_skewed_sizes((size_t)rem_2, (size_t)rem_1)) {
+        return k + difference_skewed_small_a2_uint16(a1 + i, rem_1, a2 + j,
+                                                     rem_2, a_out + k);
+    }
+    if (croaring_skewed_sizes((size_t)rem_1, (size_t)rem_2)) {
+        return k + difference_skewed_small_a1_uint16(a1 + i, rem_1, a2 + j,
+                                                     rem_2, a_out + k);
+    }
+    while (i < length1 && j < length2) {
+        const uint16_t a = a1[i], b = a2[j];
+        a_out[k] = a;
+        k += (a < b);
+        i += (a <= b);
+        j += (a >= b);
+    }
+    if (i < length1) {
+        memmove(a_out + k, a1 + i, sizeof(uint16_t) * (length1 - i));
+        k += length1 - i;
+    }
+    return k;
 }
 
+CROARING_ALLOW_UNALIGNED
 int32_t xor_uint16(const uint16_t *array_1, int32_t card_1,
                    const uint16_t *array_2, int32_t card_2, uint16_t *out) {
+    if (croaring_skewed_sizes((size_t)card_1, (size_t)card_2)) {
+        return xor_skewed_uint16(array_1, (size_t)card_1, array_2,
+                                 (size_t)card_2, out);
+    }
+    if (croaring_skewed_sizes((size_t)card_2, (size_t)card_1)) {
+        return xor_skewed_uint16(array_2, (size_t)card_2, array_1,
+                                 (size_t)card_1, out);
+    }
     int32_t pos1 = 0, pos2 = 0, pos_out = 0;
-    while (pos1 < card_1 && pos2 < card_2) {
-        const uint16_t v1 = array_1[pos1];
-        const uint16_t v2 = array_2[pos2];
-        if (v1 == v2) {
-            ++pos1;
-            ++pos2;
-            continue;
-        }
-        if (v1 < v2) {
-            out[pos_out++] = v1;
-            ++pos1;
+    while (pos1 + 4 <= card_1 && pos2 + 4 <= card_2) {
+        if (array_1[pos1 + 3] < array_2[pos2]) {
+            memcpy(out + pos_out, array_1 + pos1, 4 * sizeof(uint16_t));
+            pos_out += 4;
+            pos1 += 4;
+        } else if (array_2[pos2 + 3] < array_1[pos1]) {
+            memcpy(out + pos_out, array_2 + pos2, 4 * sizeof(uint16_t));
+            pos_out += 4;
+            pos2 += 4;
+        } else if (croaring_equal4_uint16(array_1 + pos1, array_2 + pos2)) {
+            pos1 += 4;
+            pos2 += 4;
         } else {
-            out[pos_out++] = v2;
-            ++pos2;
+            for (int step = 0; step < 4; step++) {
+                const uint16_t v1 = array_1[pos1], v2 = array_2[pos2];
+                out[pos_out] = v1 < v2 ? v1 : v2;
+                pos_out += (v1 != v2);
+                pos1 += (v1 <= v2);
+                pos2 += (v1 >= v2);
+            }
         }
+    }
+    // Fewer than four values remain on one side. If many remain on the
+    // other, gallop rather than step through them one at a time.
+    const size_t rem_1 = (size_t)(card_1 - pos1),
+                 rem_2 = (size_t)(card_2 - pos2);
+    if (croaring_skewed_sizes(rem_1, rem_2)) {
+        return pos_out + xor_skewed_uint16(array_1 + pos1, rem_1,
+                                           array_2 + pos2, rem_2,
+                                           out + pos_out);
+    }
+    if (croaring_skewed_sizes(rem_2, rem_1)) {
+        return pos_out + xor_skewed_uint16(array_2 + pos2, rem_2,
+                                           array_1 + pos1, rem_1,
+                                           out + pos_out);
+    }
+    while (pos1 < card_1 && pos2 < card_2) {
+        const uint16_t v1 = array_1[pos1], v2 = array_2[pos2];
+        out[pos_out] = v1 < v2 ? v1 : v2;
+        pos_out += (v1 != v2);
+        pos1 += (v1 <= v2);
+        pos2 += (v1 >= v2);
     }
     if (pos1 < card_1) {
         const size_t n_elems = card_1 - pos1;
@@ -17688,39 +19439,32 @@ int32_t xor_uint16(const uint16_t *array_1, int32_t card_1,
  */
 CROARING_TARGET_AVX2
 
-// Assuming that vInput1 and vInput2 are sorted, produces a sorted output going
-// from vecMin all the way to vecMax
-// developed originally for merge sort using SIMD instructions.
-// Standard merge. See, e.g., Inoue and Taura, SIMD- and Cache-Friendly
-// Algorithm for Sorting an Array of Structures
-static inline void sse_merge(const __m128i *vInput1,
-                             const __m128i *vInput2,              // input 1 & 2
-                             __m128i *vecMin, __m128i *vecMax) {  // output
-    __m128i vecTmp;
-    vecTmp = _mm_min_epu16(*vInput1, *vInput2);
-    *vecMax = _mm_max_epu16(*vInput1, *vInput2);
-    vecTmp = _mm_alignr_epi8(vecTmp, vecTmp, 2);
-    *vecMin = _mm_min_epu16(vecTmp, *vecMax);
-    *vecMax = _mm_max_epu16(vecTmp, *vecMax);
-    vecTmp = _mm_alignr_epi8(*vecMin, *vecMin, 2);
-    *vecMin = _mm_min_epu16(vecTmp, *vecMax);
-    *vecMax = _mm_max_epu16(vecTmp, *vecMax);
-    vecTmp = _mm_alignr_epi8(*vecMin, *vecMin, 2);
-    *vecMin = _mm_min_epu16(vecTmp, *vecMax);
-    *vecMax = _mm_max_epu16(vecTmp, *vecMax);
-    vecTmp = _mm_alignr_epi8(*vecMin, *vecMin, 2);
-    *vecMin = _mm_min_epu16(vecTmp, *vecMax);
-    *vecMax = _mm_max_epu16(vecTmp, *vecMax);
-    vecTmp = _mm_alignr_epi8(*vecMin, *vecMin, 2);
-    *vecMin = _mm_min_epu16(vecTmp, *vecMax);
-    *vecMax = _mm_max_epu16(vecTmp, *vecMax);
-    vecTmp = _mm_alignr_epi8(*vecMin, *vecMin, 2);
-    *vecMin = _mm_min_epu16(vecTmp, *vecMax);
-    *vecMax = _mm_max_epu16(vecTmp, *vecMax);
-    vecTmp = _mm_alignr_epi8(*vecMin, *vecMin, 2);
-    *vecMin = _mm_min_epu16(vecTmp, *vecMax);
-    *vecMax = _mm_max_epu16(vecTmp, *vecMax);
-    *vecMin = _mm_alignr_epi8(*vecMin, *vecMin, 2);
+// Merge two ascending vectors: *vecMin receives the 8 smallest values in
+// ascending order, *vecMax the 8 largest, also ascending. `b` is reversed, so
+// pass the operand that is not on a loop-carried chain there.
+//
+// This is the perfect-shuffle form of the bitonic merge (Stone, "Parallel
+// processing with the perfect shuffle", 1971): a lane-wise min/max between the
+// two registers followed by a 16-bit interleave, four times. A bitonic merge of
+// 16 values takes log2(16) = 4 compare-exchange stages, at distances 8, 4, 2
+// and 1. The interleave lines up the next stage's pairs in the same lanes, so
+// no stage needs a blend, and after the fourth interleave the 16 values are
+// back in sorted lane order. Only two operations per stage sit on the chain
+// through *vecMax.
+static inline void sse_merge(__m128i a, __m128i b, __m128i *vecMin,
+                             __m128i *vecMax) {
+    const __m128i rev =
+        _mm_setr_epi8(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
+    __m128i x = a;
+    __m128i y = _mm_shuffle_epi8(b, rev);
+    for (int i = 0; i < 4; i++) {
+        __m128i mn = _mm_min_epu16(x, y);
+        __m128i mx = _mm_max_epu16(x, y);
+        x = _mm_unpacklo_epi16(mn, mx);
+        y = _mm_unpackhi_epi16(mn, mx);
+    }
+    *vecMin = x;
+    *vecMax = y;
 }
 CROARING_UNTARGET_AVX2
 // used by store_unique, generated by simdunion.py
@@ -18095,17 +19839,28 @@ static inline uint32_t unique(uint16_t *out, uint32_t len) {
     return pos;
 }
 
-// use with qsort, could be avoided
-static int uint16_compare(const void *a, const void *b) {
-    return (*(uint16_t *)a - *(uint16_t *)b);
+// Sort a very short run of uint16 values in place. The callers below feed this
+// at most 16 values; calling qsort() for that costs more in glibc merge-sort
+// setup, function-pointer compares and memmove traffic than the sort itself.
+static inline void sort_uint16_short(uint16_t *z, uint32_t n) {
+    for (uint32_t i = 1; i < n; i++) {
+        uint16_t v = z[i];
+        uint32_t j = i;
+        while (j > 0 && z[j - 1] > v) {
+            z[j] = z[j - 1];
+            j--;
+        }
+        z[j] = v;
+    }
 }
 
 CROARING_TARGET_AVX2
 // a one-pass SSE union algorithm
 // This function may not be safe if array1 == output or array2 == output.
-uint32_t union_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
-                        const uint16_t *__restrict__ array2, uint32_t length2,
-                        uint16_t *__restrict__ output) {
+CROARING_ALLOW_UNALIGNED
+uint32_t union_vector16(const uint16_t *array1, uint32_t length1,
+                        const uint16_t *array2, uint32_t length2,
+                        uint16_t *output) {
     if ((length1 < 8) || (length2 < 8)) {
         return (uint32_t)union_uint16(array1, length1, array2, length2, output);
     }
@@ -18121,7 +19876,7 @@ uint32_t union_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
     pos1++;
     vB = _mm_lddqu_si128((const __m128i *)array2 + pos2);
     pos2++;
-    sse_merge(&vA, &vB, &vecMin, &vecMax);
+    sse_merge(vA, vB, &vecMin, &vecMax);
     laststore = _mm_set1_epi16(-1);
     output += store_unique(laststore, vecMin, output);
     laststore = vecMin;
@@ -18147,11 +19902,11 @@ uint32_t union_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
                     break;
                 }
             }
-            sse_merge(&V, &vecMax, &vecMin, &vecMax);
+            sse_merge(vecMax, V, &vecMin, &vecMax);
             output += store_unique(laststore, vecMin, output);
             laststore = vecMin;
         }
-        sse_merge(&V, &vecMax, &vecMin, &vecMax);
+        sse_merge(vecMax, V, &vecMin, &vecMax);
         output += store_unique(laststore, vecMin, output);
         laststore = vecMin;
     }
@@ -18166,7 +19921,7 @@ uint32_t union_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
         memcpy(buffer + leftoversize, array1 + 8 * pos1,
                (length1 - 8 * len1) * sizeof(uint16_t));
         leftoversize += length1 - 8 * len1;
-        qsort(buffer, leftoversize, sizeof(uint16_t), uint16_compare);
+        sort_uint16_short(buffer, leftoversize);
 
         leftoversize = unique(buffer, leftoversize);
         len += (uint32_t)union_uint16(buffer, leftoversize, array2 + 8 * pos2,
@@ -18175,7 +19930,7 @@ uint32_t union_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
         memcpy(buffer + leftoversize, array2 + 8 * pos2,
                (length2 - 8 * len2) * sizeof(uint16_t));
         leftoversize += length2 - 8 * len2;
-        qsort(buffer, leftoversize, sizeof(uint16_t), uint16_compare);
+        sort_uint16_short(buffer, leftoversize);
         leftoversize = unique(buffer, leftoversize);
         len += (uint32_t)union_uint16(buffer, leftoversize, array1 + 8 * pos1,
                                       length1 - 8 * pos1, output);
@@ -18187,6 +19942,192 @@ CROARING_UNTARGET_AVX2
 /**
  * End of the SIMD 16-bit union code
  *
+ */
+
+/**
+ * Start of the AVX-512 16-bit union code.
+ *
+ * union_vector16 above merges 8 lanes at a time: 4 compare-exchange stages per
+ * 8 output values. With AVX-512 we can merge 32+32 lanes with a Batcher bitonic
+ * network: one reverse plus 5 compare-exchange stages per sorted half, i.e.
+ * fewer operations per output value. This needs cross-lane 16-bit permutes
+ * (vpermw, vpermt2w) and a 16-bit compress store (vpcompressw); AVX2 has none
+ * of these, so the algorithm is genuinely AVX-512-only rather than a wider
+ * rerun of the SSE code.
+ */
+#if CROARING_COMPILER_SUPPORTS_AVX512
+
+CROARING_TARGET_AVX512
+
+// A compare-exchange at distance d pairs lane i with lane i^d and keeps the
+// smaller value in whichever lane has its d-bit clear. `hi` selects the lanes
+// whose d-bit is set.
+static inline __m512i avx512_cx16(__m512i v, __m512i t, __mmask32 hi) {
+    return _mm512_mask_min_epu16(_mm512_max_epu16(v, t), ~hi, v, t);
+}
+
+// Sort a bitonic 32-lane sequence into ascending order. Each distance has a
+// dedicated cheap shuffle, so no stage needs a full vpermw.
+static inline __m512i avx512_bitonic_sort32(__m512i v) {
+    v = avx512_cx16(v, _mm512_shuffle_i64x2(v, v, 0x4E), 0xFFFF0000u);  // d=16
+    v = avx512_cx16(v, _mm512_shuffle_i64x2(v, v, 0xB1), 0xFF00FF00u);  // d=8
+    v = avx512_cx16(v, _mm512_shuffle_epi32(v, (_MM_PERM_ENUM)0x4E),
+                    0xF0F0F0F0u);  // d=4
+    v = avx512_cx16(v, _mm512_shuffle_epi32(v, (_MM_PERM_ENUM)0xB1),
+                    0xCCCCCCCCu);                              // d=2
+    v = avx512_cx16(v, _mm512_rol_epi32(v, 16), 0xAAAAAAAAu);  // d=1
+    return v;
+}
+
+// Merge two ascending 32-lane vectors: *lo receives the 32 smallest values in
+// ascending order, *hi the 32 largest, also ascending.
+static inline void avx512_bitonic_merge32(__m512i a, __m512i b, __m512i *lo,
+                                          __m512i *hi) {
+    static const uint16_t revtab[32] = {
+        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+        15, 14, 13, 12, 11, 10, 9,  8,  7,  6,  5,  4,  3,  2,  1,  0};
+    __m512i br = _mm512_permutexvar_epi16(
+        _mm512_loadu_si512((const __m512i *)revtab), b);
+    *lo = avx512_bitonic_sort32(_mm512_min_epu16(a, br));
+    *hi = avx512_bitonic_sort32(_mm512_max_epu16(a, br));
+}
+
+// Write the values of the ascending vector `v` that differ from their
+// predecessor, where the predecessor of lane 0 is *last. Updates *last to the
+// largest value emitted and returns how many values were written.
+static inline int avx512_emit_unique16(__m512i v, uint16_t *out,
+                                       uint16_t *last) {
+    static const uint16_t shift1[32] = {
+        32, 0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+    __m512i prev = _mm512_permutex2var_epi16(
+        v, _mm512_loadu_si512((const __m512i *)shift1),
+        _mm512_set1_epi16((short)*last));
+    __mmask32 keep = _mm512_cmpneq_epi16_mask(v, prev);
+    _mm512_mask_compressstoreu_epi16(out, keep, v);
+    *last = (uint16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v, 3), 7);
+    return (int)roaring_hamming(keep);
+}
+
+/**
+ * A one-pass AVX-512 union of two sorted uint16 arrays.
+ *
+ * As with union_vector16, the caller must guarantee that `output` has room for
+ * size_1 + size_2 values. Partial overlap of `output` with the inputs is
+ * tolerated in exactly the same way union_vector16 tolerates it (see the long
+ * comment in array_run_container_inplace_union): after consuming p1 + p2 whole
+ * 32-lane blocks this routine has written at most 32*(p1+p2) - 32 values,
+ * because one merged block is always held back in `vmax`. The output pointer
+ * therefore stays strictly behind the read pointers.
+ *
+ * That bound is exactly tight rather than merely satisfied: in the worst case
+ * the final merge below writes its last value to precisely the slot the last
+ * input value was read from. Anything that reduces how much the tail holds back
+ * -- shrinking `pending`, emitting `vmax` sooner -- silently breaks aliased
+ * callers, so re-derive the bound before changing the buffering here.
+ */
+CROARING_ALLOW_UNALIGNED
+uint32_t avx512_union_uint16(const uint16_t *array1, uint32_t length1,
+                             const uint16_t *array2, uint32_t length2,
+                             uint16_t *output) {
+    const uint32_t W = 32;  // lanes per 512-bit register
+    if (length1 < W || length2 < W) {
+        // Not enough on one side to fill a block. union_vector16 keeps
+        // vectorizing at 8-lane granularity, so it still beats the scalar
+        // merge once there is a worthwhile amount of data on the other side;
+        // below that its own fixed overhead dominates.
+        if (length1 + length2 >= 64) {
+            return union_vector16(array1, length1, array2, length2, output);
+        }
+        return (uint32_t)union_uint16(array1, length1, array2, length2, output);
+    }
+    const uint32_t blocks1 = length1 / W, blocks2 = length2 / W;
+    uint32_t p1 = 0, p2 = 0;
+    uint16_t *out = output;
+    __m512i vmin, vmax;
+
+    avx512_bitonic_merge32(_mm512_loadu_si512((const __m512i *)array1),
+                           _mm512_loadu_si512((const __m512i *)array2), &vmin,
+                           &vmax);
+    p1 = 1;
+    p2 = 1;
+    // Lane 0 of the very first block has no predecessor. Seeding `last` with a
+    // value that differs from it in one bit keeps the first value.
+    uint16_t last =
+        (uint16_t)(_mm_extract_epi16(_mm512_castsi512_si128(vmin), 0) ^ 1);
+    out += avx512_emit_unique16(vmin, out, &last);
+
+    while (p1 < blocks1 && p2 < blocks2) {
+        // Which side advances is essentially unpredictable, so select the
+        // source pointer without branching.
+        const uint16_t *pa = array1 + W * p1;
+        const uint16_t *pb = array2 + W * p2;
+        const uint32_t take1 = (*pa <= *pb) ? 1 : 0;
+        const __m512i v =
+            _mm512_loadu_si512((const __m512i *)(take1 ? pa : pb));
+        p1 += take1;
+        p2 += 1 - take1;
+        avx512_bitonic_merge32(vmax, v, &vmin, &vmax);
+        out += avx512_emit_unique16(vmin, out, &last);
+    }
+
+    // The ragged tail: the values still held in vmax, plus at most W-1 leftover
+    // values from the exhausted side, plus the rest of the other side. Two
+    // two-way merges branch-predict far better than one three-way merge.
+    //
+    // vmax can hold the same value twice (once from each input), so it goes
+    // through avx512_emit_unique16 rather than a raw store: that dedups within
+    // the block and against `last` at the same time. Every remaining tail value
+    // is >= last and the tail is sorted, so for the two scalar inputs only the
+    // very first value can still duplicate `last`.
+    uint16_t pending[32];
+    uint16_t pending_last = last;
+    size_t npending =
+        (size_t)avx512_emit_unique16(vmax, pending, &pending_last);
+
+    const uint16_t *rest1 = array1 + W * p1, *rest2 = array2 + W * p2;
+    size_t nrest1 = length1 - W * p1, nrest2 = length2 - W * p2;
+    const uint16_t *shortrest, *longrest;
+    size_t nshort, nlong;
+    if (p1 == blocks1) {
+        shortrest = rest1;
+        nshort = nrest1;
+        longrest = rest2;
+        nlong = nrest2;
+    } else {
+        shortrest = rest2;
+        nshort = nrest2;
+        longrest = rest1;
+        nlong = nrest1;
+    }
+    if (nshort > 0 && shortrest[0] == last) {
+        shortrest++;
+        nshort--;
+    }
+    if (nlong > 0 && longrest[0] == last) {
+        longrest++;
+        nlong--;
+    }
+
+    uint16_t merged[2 * 32];  // <= W pending + (W-1) leftover
+    size_t nmerged = union_uint16(pending, npending, shortrest, nshort, merged);
+    // When the small side held fewer than two blocks the loop above ran at most
+    // once, so `longrest` can still be most of the larger input. Finishing that
+    // scalar would give away more than the block loop won, hence the same
+    // 8-lane handoff as in the short-input case.
+    if (nlong >= 64) {
+        out += union_vector16(merged, (uint32_t)nmerged, longrest,
+                              (uint32_t)nlong, out);
+    } else {
+        out += union_uint16(merged, nmerged, longrest, nlong, out);
+    }
+    return (uint32_t)(out - output);
+}
+CROARING_UNTARGET_AVX512
+#endif  // CROARING_COMPILER_SUPPORTS_AVX512
+
+/**
+ * End of the AVX-512 16-bit union code.
  */
 
 /**
@@ -18227,9 +20168,10 @@ static inline uint32_t unique_xor(uint16_t *out, uint32_t len) {
 }
 CROARING_TARGET_AVX2
 // a one-pass SSE xor algorithm
-uint32_t xor_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
-                      const uint16_t *__restrict__ array2, uint32_t length2,
-                      uint16_t *__restrict__ output) {
+CROARING_ALLOW_UNALIGNED
+uint32_t xor_vector16(const uint16_t *array1, uint32_t length1,
+                      const uint16_t *array2, uint32_t length2,
+                      uint16_t *output) {
     if ((length1 < 8) || (length2 < 8)) {
         return xor_uint16(array1, length1, array2, length2, output);
     }
@@ -18245,7 +20187,7 @@ uint32_t xor_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
     pos1++;
     vB = _mm_lddqu_si128((const __m128i *)array2 + pos2);
     pos2++;
-    sse_merge(&vA, &vB, &vecMin, &vecMax);
+    sse_merge(vA, vB, &vecMin, &vecMax);
     laststore = _mm_set1_epi16(-1);
     uint16_t buffer[17];
     output += store_unique_xor(laststore, vecMin, output);
@@ -18273,14 +20215,14 @@ uint32_t xor_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
                     break;
                 }
             }
-            sse_merge(&V, &vecMax, &vecMin, &vecMax);
+            sse_merge(vecMax, V, &vecMin, &vecMax);
             // conditionally stores the last value of laststore as well as all
             // but the
             // last value of vecMin
             output += store_unique_xor(laststore, vecMin, output);
             laststore = vecMin;
         }
-        sse_merge(&V, &vecMax, &vecMin, &vecMax);
+        sse_merge(vecMax, V, &vecMin, &vecMax);
         // conditionally stores the last value of laststore as well as all but
         // the
         // last value of vecMin
@@ -18307,7 +20249,7 @@ uint32_t xor_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
                    (length2 - 8 * pos2) * sizeof(uint16_t));
             len += (length2 - 8 * pos2);
         } else {
-            qsort(buffer, leftoversize, sizeof(uint16_t), uint16_compare);
+            sort_uint16_short(buffer, leftoversize);
             leftoversize = unique_xor(buffer, leftoversize);
             len += xor_uint16(buffer, leftoversize, array2 + 8 * pos2,
                               length2 - 8 * pos2, output);
@@ -18321,7 +20263,7 @@ uint32_t xor_vector16(const uint16_t *__restrict__ array1, uint32_t length1,
                    (length1 - 8 * pos1) * sizeof(uint16_t));
             len += (length1 - 8 * pos1);
         } else {
-            qsort(buffer, leftoversize, sizeof(uint16_t), uint16_compare);
+            sort_uint16_short(buffer, leftoversize);
             leftoversize = unique_xor(buffer, leftoversize);
             len += xor_uint16(buffer, leftoversize, array1 + 8 * pos1,
                               length1 - 8 * pos1, output);
@@ -18433,7 +20375,24 @@ size_t fast_union_uint16(const uint16_t *set_1, size_t size_1,
                          const uint16_t *set_2, size_t size_2,
                          uint16_t *buffer) {
 #if CROARING_IS_X64
-    if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
+    if (size_1 * CROARING_SKEWED_VECTOR_MERGE_RATIO < size_2 ||
+        size_2 * CROARING_SKEWED_VECTOR_MERGE_RATIO < size_1) {
+        return union_uint16(set_1, size_1, set_2, size_2, buffer);
+    }
+    const unsigned support = (unsigned)croaring_hardware_support();
+#if CROARING_COMPILER_SUPPORTS_AVX512
+    if (support & ROARING_SUPPORTS_AVX512) {
+        // compute union with smallest array first
+        if (size_1 < size_2) {
+            return avx512_union_uint16(set_1, (uint32_t)size_1, set_2,
+                                       (uint32_t)size_2, buffer);
+        } else {
+            return avx512_union_uint16(set_2, (uint32_t)size_2, set_1,
+                                       (uint32_t)size_1, buffer);
+        }
+    }
+#endif  // CROARING_COMPILER_SUPPORTS_AVX512
+    if (support & ROARING_SUPPORTS_AVX2) {
         // compute union with smallest array first
         if (size_1 < size_2) {
             return union_vector16(set_1, (uint32_t)size_1, set_2,
@@ -18462,6 +20421,7 @@ size_t fast_union_uint16(const uint16_t *set_1, size_t size_1,
 #if CROARING_IS_X64
 #if CROARING_COMPILER_SUPPORTS_AVX512
 CROARING_TARGET_AVX512
+CROARING_ALLOW_UNALIGNED
 static inline bool _avx512_memequals(const void *s1, const void *s2, size_t n) {
     const uint8_t *ptr1 = (const uint8_t *)s1;
     const uint8_t *ptr2 = (const uint8_t *)s2;
@@ -18520,6 +20480,7 @@ CROARING_UNTARGET_AVX512
 #endif  // CROARING_COMPILER_SUPPORTS_AVX512
 
 CROARING_TARGET_AVX2
+CROARING_ALLOW_UNALIGNED
 static inline bool _avx2_memequals(const void *s1, const void *s2, size_t n) {
     const uint8_t *ptr1 = (const uint8_t *)s1;
     const uint8_t *ptr2 = (const uint8_t *)s2;
@@ -19196,42 +21157,74 @@ const uint8_t vbmi2_table[64] = {
     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
     32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
     48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+// Reference:
+// https://lemire.me/blog/2022/05/10/faster-bitset-decoding-using-intel-avx-512/
+//
+// One VPCOMPRESSB (AVX-512 VBMI2) turns a whole 64-bit word into the (up to
+// 64) byte-sized positions of its set bits in a single shot; the positions are
+// then widened 16 at a time with VPMOVZXBD and added to a running base vector.
+//
+// Two details matter for speed. Each block is stored under a mask derived from
+// BZHI(-1, popcount), so a store writes exactly the values it produced: the
+// caller needs no padding past the values it asked for, and no store bandwidth
+// goes to values nobody wants. And only the ceil(popcount/16) blocks that
+// carry a value are computed at all -- bitset containers are usually well
+// under half full, so the later blocks are almost always skipped.
+CROARING_ALLOW_UNALIGNED
 size_t bitset_extract_setbits_avx512(const uint64_t *words, size_t length,
                                      uint32_t *vout, size_t outcapacity,
                                      uint32_t base) {
-    uint32_t *out = (uint32_t *)vout;
+    if (outcapacity == 0) return 0;
+    uint32_t *out = vout;
     uint32_t *initout = out;
     uint32_t *safeout = out + outcapacity;
-    __m512i base_v = _mm512_set1_epi32(base);
-    __m512i index_table = _mm512_loadu_si512(vbmi2_table);
+    // base_v holds the value of bit 0 of the word being decoded.
+    __m512i base_v = _mm512_set1_epi32((int)base);
+    const __m512i inc_v = _mm512_set1_epi32(64);
+    const __m512i index_table = _mm512_loadu_si512(vbmi2_table);
     size_t i = 0;
 
-    for (; (i < length) && ((out + 64) < safeout); i += 1) {
+    for (; i < length; i++) {
         uint64_t v = words[i];
-        __m512i vec = _mm512_maskz_compress_epi8(v, index_table);
-
-        uint8_t advance = (uint8_t)roaring_hamming(v);
-
-        __m512i vbase =
-            _mm512_add_epi32(base_v, _mm512_set1_epi32((int)(i * 64)));
-        __m512i r1 = _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(vec, 0));
-        __m512i r2 = _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(vec, 1));
-        __m512i r3 = _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(vec, 2));
-        __m512i r4 = _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(vec, 3));
-
-        r1 = _mm512_add_epi32(r1, vbase);
-        r2 = _mm512_add_epi32(r2, vbase);
-        r3 = _mm512_add_epi32(r3, vbase);
-        r4 = _mm512_add_epi32(r4, vbase);
-        _mm512_storeu_si512((__m512i *)out, r1);
-        _mm512_storeu_si512((__m512i *)(out + 16), r2);
-        _mm512_storeu_si512((__m512i *)(out + 32), r3);
-        _mm512_storeu_si512((__m512i *)(out + 48), r4);
-
-        out += advance;
+        if (v != 0) {
+            size_t advance = (size_t)roaring_hamming(v);
+            if (out + advance > safeout) break;
+            __m512i vec = _mm512_maskz_compress_epi8((__mmask64)v, index_table);
+            // BZHI(-1, advance): advance is in [1, 64] here, so the shift is
+            // well defined.
+            uint64_t bits = ~UINT64_C(0) >> (64 - advance);
+            _mm512_mask_storeu_epi32(
+                out, (__mmask16)bits,
+                _mm512_add_epi32(
+                    base_v, _mm512_cvtepu8_epi32(_mm512_castsi512_si128(vec))));
+            if (advance > 16) {
+                _mm512_mask_storeu_epi32(
+                    out + 16, (__mmask16)(bits >> 16),
+                    _mm512_add_epi32(base_v,
+                                     _mm512_cvtepu8_epi32(
+                                         _mm512_extracti32x4_epi32(vec, 1))));
+                if (advance > 32) {
+                    _mm512_mask_storeu_epi32(
+                        out + 32, (__mmask16)(bits >> 32),
+                        _mm512_add_epi32(
+                            base_v, _mm512_cvtepu8_epi32(
+                                        _mm512_extracti32x4_epi32(vec, 2))));
+                    if (advance > 48) {
+                        _mm512_mask_storeu_epi32(
+                            out + 48, (__mmask16)(bits >> 48),
+                            _mm512_add_epi32(
+                                base_v,
+                                _mm512_cvtepu8_epi32(
+                                    _mm512_extracti32x4_epi32(vec, 3))));
+                    }
+                }
+            }
+            out += advance;
+        }
+        base_v = _mm512_add_epi32(base_v, inc_v);
     }
 
-    base += i * 64;
+    base += (uint32_t)(i * 64);
 
     for (; (i < length) && (out < safeout); ++i) {
         uint64_t w = words[i];
@@ -19250,47 +21243,117 @@ size_t bitset_extract_setbits_avx512(const uint64_t *words, size_t length,
     return out - initout;
 }
 
-// Reference:
-// https://lemire.me/blog/2022/05/10/faster-bitset-decoding-using-intel-avx-512/
+// Writes the "advance" values of the word "v" to "out", adding them to the
+// 16-bit lanes of "base_v".
+static inline void avx512_decode_word_uint16(uint64_t v, unsigned advance,
+                                             __m512i base_v,
+                                             __m512i index_table,
+                                             uint16_t *out) {
+    __m512i vec = _mm512_maskz_compress_epi8((__mmask64)v, index_table);
+    _mm512_mask_storeu_epi16(
+        out, (__mmask32)_bzhi_u64(~UINT64_C(0), advance),
+        _mm512_add_epi16(base_v,
+                         _mm512_cvtepu8_epi16(_mm512_castsi512_si256(vec))));
+    if (advance > 32) {
+        _mm512_mask_storeu_epi16(
+            out + 32, (__mmask32)_bzhi_u64(~UINT64_C(0), advance - 32),
+            _mm512_add_epi16(base_v, _mm512_cvtepu8_epi16(
+                                         _mm512_extracti64x4_epi64(vec, 1))));
+    }
+}
+
+// Same kernel as bitset_extract_setbits_avx512, writing 16-bit values, so the
+// blocks hold 32 values instead of 16. It is called by
+// array_container_from_bitset, with "capacity" set to the cardinality, on
+// sparse input (at most 4096 values), where many words can be zero. How best
+// to skip them depends on how many there are:
+//
+// - Testing each word ("if (v != 0)") is mispredicted about once per value
+//   when zero and nonzero words alternate, as when about 1000 values are
+//   spread out: that was up to 2.7x slower than the loops below.
+// - From 2048 values (two per word on average), we decode every word without
+//   testing it: with v == 0, the masked store writes nothing and we advance by
+//   zero.
+// - Below 2048 values, decoding every word wastes time when most are zero, so
+//   we test eight words at a time and visit only the nonzero ones: a run of
+//   zero words costs little, and a group of eight words costs about one
+//   misprediction, when the inner loop exits.
+//
+// See microbenchmarks/bitset_to_array_bench.cpp. Either way, we stop once
+// "capacity" values are written, so that we do not scan the words past the
+// last value.
+CROARING_ALLOW_UNALIGNED
 size_t bitset_extract_setbits_avx512_uint16(const uint64_t *array,
                                             size_t length, uint16_t *vout,
                                             size_t capacity, uint16_t base) {
-    uint16_t *out = (uint16_t *)vout;
+    if (capacity == 0) return 0;
+    uint16_t *out = vout;
     uint16_t *initout = out;
     uint16_t *safeout = vout + capacity;
 
-    __m512i base_v = _mm512_set1_epi16(base);
-    __m512i index_table = _mm512_loadu_si512(vbmi2_table);
+    const __m512i index_table = _mm512_loadu_si512(vbmi2_table);
     size_t i = 0;
 
-    for (; (i < length) && ((out + 64) < safeout); i++) {
-        uint64_t v = array[i];
-        __m512i vec = _mm512_maskz_compress_epi8(v, index_table);
-
-        uint8_t advance = (uint8_t)roaring_hamming(v);
-
-        __m512i vbase =
-            _mm512_add_epi16(base_v, _mm512_set1_epi16((short)(i * 64)));
-        __m512i r1 = _mm512_cvtepi8_epi16(_mm512_extracti32x8_epi32(vec, 0));
-        __m512i r2 = _mm512_cvtepi8_epi16(_mm512_extracti32x8_epi32(vec, 1));
-
-        r1 = _mm512_add_epi16(r1, vbase);
-        r2 = _mm512_add_epi16(r2, vbase);
-
-        _mm512_storeu_si512((__m512i *)out, r1);
-        _mm512_storeu_si512((__m512i *)(out + 32), r2);
-        out += advance;
+    // When "capacity" truncates the output, the loops below stop at the word
+    // that does not fit, and the scalar loop at the end writes the values that
+    // do.
+    if (capacity >= 2048) {
+        __m512i base_v = _mm512_set1_epi16((short)base);
+        const __m512i inc_v = _mm512_set1_epi16(64);
+        // Four words hold at most 256 values: no need to check the capacity
+        // for each one while there is room for that many.
+        for (; (i + 4 <= length) && ((size_t)(safeout - out) >= 4 * 64);
+             i += 4) {
+            for (size_t j = 0; j < 4; j++) {
+                uint64_t v = array[i + j];
+                unsigned advance = (unsigned)roaring_hamming(v);
+                avx512_decode_word_uint16(v, advance, base_v, index_table, out);
+                out += advance;
+                base_v = _mm512_add_epi16(base_v, inc_v);
+            }
+        }
+        for (; (i < length) && (out < safeout); i++) {
+            uint64_t v = array[i];
+            unsigned advance = (unsigned)roaring_hamming(v);
+            if ((size_t)(safeout - out) < advance) break;
+            avx512_decode_word_uint16(v, advance, base_v, index_table, out);
+            out += advance;
+            base_v = _mm512_add_epi16(base_v, inc_v);
+        }
+    } else {
+        bool truncated = false;
+        while ((i + 8 <= length) && (out < safeout)) {
+            __m512i words = _mm512_loadu_si512((const __m512i *)(array + i));
+            uint32_t nonzero = (uint32_t)_mm512_test_epi64_mask(words, words);
+            while (nonzero != 0) {
+                size_t j = (size_t)roaring_trailing_zeroes(nonzero);
+                uint64_t v = array[i + j];
+                unsigned advance = (unsigned)roaring_hamming(v);
+                if ((size_t)(safeout - out) < advance) {
+                    i += j;
+                    truncated = true;
+                    break;
+                }
+                avx512_decode_word_uint16(
+                    v, advance,
+                    _mm512_set1_epi16((short)(uint16_t)(base + (i + j) * 64)),
+                    index_table, out);
+                out += advance;
+                nonzero &= nonzero - 1;
+            }
+            if (truncated) break;
+            i += 8;
+        }
     }
 
-    base += i * 64;
+    base = (uint16_t)(base + i * 64);
 
     for (; (i < length) && (out < safeout); ++i) {
         uint64_t w = array[i];
         while ((w != 0) && (out < safeout)) {
             int r =
                 roaring_trailing_zeroes(w);  // on x64, should compile to TZCNT
-            uint32_t val = r + base;
-            memcpy(out, &val, sizeof(uint16_t));
+            *out = (uint16_t)(r + base);
             out++;
             w &= (w - 1);
         }
@@ -19299,13 +21362,52 @@ size_t bitset_extract_setbits_avx512_uint16(const uint64_t *array,
 
     return out - initout;
 }
+
+// Unlike bitset_extract_setbits_avx512_uint16, there is no "if (v != 0)"
+// test: on sparse intersections, about half the words are zero and the test
+// is mispredicted about once per value. With v == 0, the masked store writes
+// nothing and we advance by zero. The stores never write past the last value.
+// We stop once all "card" values are written: masked stores with an empty
+// mask can still need a slow microcode assist when they touch a page that
+// was never written, such as one past the end of "out".
+CROARING_ALLOW_UNALIGNED
+size_t bitset_extract_intersection_setbits_avx512_uint16(
+    const uint64_t *__restrict__ words1, const uint64_t *__restrict__ words2,
+    size_t length, uint16_t *out, size_t card, uint16_t base) {
+    uint16_t *initout = out;
+    uint16_t *const endout = out + card;
+    __m512i base_v = _mm512_set1_epi16((short)base);
+    const __m512i inc_v = _mm512_set1_epi16(64);
+    const __m512i index_table = _mm512_loadu_si512(vbmi2_table);
+    for (size_t i = 0; i < length && out < endout; i++) {
+        uint64_t v = words1[i] & words2[i];
+        unsigned advance = (unsigned)roaring_hamming(v);
+        __m512i vec = _mm512_maskz_compress_epi8((__mmask64)v, index_table);
+        _mm512_mask_storeu_epi16(
+            out, (__mmask32)_bzhi_u64(~UINT64_C(0), advance),
+            _mm512_add_epi16(
+                base_v, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(vec))));
+        if (advance > 32) {
+            _mm512_mask_storeu_epi16(
+                out + 32, (__mmask32)_bzhi_u64(~UINT64_C(0), advance - 32),
+                _mm512_add_epi16(
+                    base_v,
+                    _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(vec, 1))));
+        }
+        out += advance;
+        base_v = _mm512_add_epi16(base_v, inc_v);
+    }
+    return out - initout;
+}
 CROARING_UNTARGET_AVX512
 #endif
 
 CROARING_TARGET_AVX2
+CROARING_ALLOW_UNALIGNED
 size_t bitset_extract_setbits_avx2(const uint64_t *words, size_t length,
                                    uint32_t *out, size_t outcapacity,
                                    uint32_t base) {
+    if (outcapacity == 0) return 0;
     uint32_t *initout = out;
     __m256i baseVec = _mm256_set1_epi32(base - 1);
     __m256i incVec = _mm256_set1_epi32(64);
@@ -19357,6 +21459,7 @@ size_t bitset_extract_setbits_avx2(const uint64_t *words, size_t length,
 CROARING_UNTARGET_AVX2
 #endif  // CROARING_IS_X64
 
+CROARING_ALLOW_UNALIGNED
 size_t bitset_extract_setbits(const uint64_t *words, size_t length,
                               uint32_t *out, uint32_t base) {
     int outpos = 0;
@@ -19376,6 +21479,7 @@ size_t bitset_extract_setbits(const uint64_t *words, size_t length,
     return outpos;
 }
 
+CROARING_ALLOW_UNALIGNED
 size_t bitset_extract_intersection_setbits_uint16(
     const uint64_t *__restrict__ words1, const uint64_t *__restrict__ words2,
     size_t length, uint16_t *out, uint16_t base) {
@@ -19392,6 +21496,83 @@ size_t bitset_extract_intersection_setbits_uint16(
     return outpos;
 }
 
+// Decodes the words of (words1 AND words2) from index *i onward, writing K
+// values per word unconditionally and advancing only past the real ones, so
+// that there is no data-dependent branch unless a word has more than K bits.
+// The trailing-zero count of (w | 1 << 63) is that of w when w != 0, and 63
+// (a harmless value, later overwritten) when w == 0. The unconditional writes
+// can land up to K - 1 values past the last real one, so it stops while 64
+// slots of slack remain in "out"; the caller finishes with the plain loop.
+#define CROARING_DEFINE_EXTRACT_INTERSECTION_K(K)                             \
+    CROARING_ALLOW_UNALIGNED                                                  \
+    static inline size_t extract_intersection_branchless_##K(                 \
+        const uint64_t *__restrict__ words1,                                  \
+        const uint64_t *__restrict__ words2, size_t length, uint16_t *out,    \
+        size_t card, size_t *i, uint16_t *base) {                             \
+        size_t pos = 0;                                                       \
+        size_t j = *i;                                                        \
+        uint16_t b = *base;                                                   \
+        for (; j < length && pos + 64 <= card; ++j) {                         \
+            /* Skip groups of four empty words: rare on random data, where */ \
+            /* the branch is well predicted, but common on clustered data. */ \
+            if (j + 4 <= length &&                                            \
+                ((words1[j] & words2[j]) | (words1[j + 1] & words2[j + 1]) |  \
+                 (words1[j + 2] & words2[j + 2]) |                            \
+                 (words1[j + 3] & words2[j + 3])) == 0) {                     \
+                j += 3;                                                       \
+                b = (uint16_t)(b + 256);                                      \
+                continue;                                                     \
+            }                                                                 \
+            uint64_t w = words1[j] & words2[j];                               \
+            for (int k = 0; k < K; k++) {                                     \
+                out[pos] = (uint16_t)(b + roaring_trailing_zeroes(            \
+                                              w | (UINT64_C(1) << 63)));      \
+                pos += (w != 0);                                              \
+                w &= (w - 1);                                                 \
+            }                                                                 \
+            while (w != 0) {                                                  \
+                out[pos++] = (uint16_t)(b + roaring_trailing_zeroes(w));      \
+                w &= (w - 1);                                                 \
+            }                                                                 \
+            b = (uint16_t)(b + 64);                                           \
+        }                                                                     \
+        *i = j;                                                               \
+        *base = b;                                                            \
+        return pos;                                                           \
+    }
+CROARING_DEFINE_EXTRACT_INTERSECTION_K(1)
+CROARING_DEFINE_EXTRACT_INTERSECTION_K(2)
+CROARING_DEFINE_EXTRACT_INTERSECTION_K(4)
+CROARING_DEFINE_EXTRACT_INTERSECTION_K(8)
+#undef CROARING_DEFINE_EXTRACT_INTERSECTION_K
+
+size_t bitset_extract_intersection_setbits_uint16_with_card(
+    const uint64_t *__restrict__ words1, const uint64_t *__restrict__ words2,
+    size_t length, uint16_t *out, size_t card, uint16_t base) {
+    size_t i = 0;
+    size_t pos;
+    // Write about 2.5 times as many values per word as the average word
+    // holds, so that words with more bits than that (handled by a branch)
+    // are rare. Past 1.6 bits per word, writing 8 values costs more than the
+    // occasional branch, so 4 values serve up to 3 bits per word. The
+    // thresholds were measured on an Emerald Rapids Xeon.
+    if (card * 5 < length * 2) {
+        pos = extract_intersection_branchless_1(words1, words2, length, out,
+                                                card, &i, &base);
+    } else if (card * 5 < length * 4) {
+        pos = extract_intersection_branchless_2(words1, words2, length, out,
+                                                card, &i, &base);
+    } else if (card < length * 3) {
+        pos = extract_intersection_branchless_4(words1, words2, length, out,
+                                                card, &i, &base);
+    } else {
+        pos = extract_intersection_branchless_8(words1, words2, length, out,
+                                                card, &i, &base);
+    }
+    return pos + bitset_extract_intersection_setbits_uint16(
+                     words1 + i, words2 + i, length - i, out + pos, base);
+}
+
 #if CROARING_IS_X64
 /*
  * Given a bitset containing "length" 64-bit words, write out the position
@@ -19406,17 +21587,19 @@ size_t bitset_extract_intersection_setbits_uint16(
  * This function uses SSE decoding.
  */
 CROARING_TARGET_AVX2
+CROARING_ALLOW_UNALIGNED
 size_t bitset_extract_setbits_sse_uint16(const uint64_t *words, size_t length,
                                          uint16_t *out, size_t outcapacity,
                                          uint16_t base) {
+    if (outcapacity == 0) return 0;
     uint16_t *initout = out;
     __m128i baseVec = _mm_set1_epi16(base - 1);
     __m128i incVec = _mm_set1_epi16(64);
     __m128i add8 = _mm_set1_epi16(8);
     uint16_t *safeout = out + outcapacity;
-    const int numberofbytes = 2;  // process two bytes at a time
     size_t i = 0;
-    for (; (i < length) && (out + numberofbytes * 8 <= safeout); ++i) {
+    // Empty bytes still store eight lanes, so a word needs a full 64 slots.
+    for (; (i < length) && ((size_t)(safeout - out) >= 64); ++i) {
         uint64_t w = words[i];
         if (w == 0) {
             baseVec = _mm_add_epi16(baseVec, incVec);
@@ -19494,6 +21677,7 @@ static inline uint64_t _asm_bitset_set_list_withcard(uint64_t *words,
     if (!length) return card;
     // TODO: could unroll for performance, see bitset_set_list
     // bts is not available as an intrinsic in GCC
+    // "memory": these stores are the writes a caller later reads.
     __asm volatile(
         "1:\n"
         "movzwq (%[list]), %[pos]\n"
@@ -19507,7 +21691,9 @@ static inline uint64_t _asm_bitset_set_list_withcard(uint64_t *words,
         "jnz 1b"
         : [card] "+&r"(card), [list] "+&r"(list), [load] "=&r"(load),
           [pos] "=&r"(pos), [offset] "=&r"(offset)
-        : [end] "r"(end), [words] "r"(words), [shift] "r"(shift));
+        : [end] "r"(end), [words] "r"(words), [shift] "r"(shift)
+        :
+        /* clobbers */ "memory");
     return card;
 }
 
@@ -19519,6 +21705,7 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
     uint64_t shift = 6;
     uint64_t offset;
     uint64_t load;
+    // "memory": these stores are the writes a caller later reads.
     for (; list + 3 < end; list += 4) {
         pos = list[0];
         __asm volatile(
@@ -19527,7 +21714,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         pos = list[1];
         __asm volatile(
             "shrx %[shift], %[pos], %[offset]\n"
@@ -19535,7 +21724,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         pos = list[2];
         __asm volatile(
             "shrx %[shift], %[pos], %[offset]\n"
@@ -19543,7 +21734,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         pos = list[3];
         __asm volatile(
             "shrx %[shift], %[pos], %[offset]\n"
@@ -19551,7 +21744,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
     }
 
     while (list != end) {
@@ -19562,7 +21757,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         list++;
     }
 }
@@ -19594,6 +21791,7 @@ static inline uint64_t _asm_bitset_clear_list(uint64_t *words, uint64_t card,
     return card;
 }
 
+CROARING_ALLOW_UNALIGNED
 static inline uint64_t _scalar_bitset_clear_list(uint64_t *words, uint64_t card,
                                                  const uint16_t *list,
                                                  uint64_t length) {
@@ -19612,6 +21810,7 @@ static inline uint64_t _scalar_bitset_clear_list(uint64_t *words, uint64_t card,
     return card;
 }
 
+CROARING_ALLOW_UNALIGNED
 static inline uint64_t _scalar_bitset_set_list_withcard(uint64_t *words,
                                                         uint64_t card,
                                                         const uint16_t *list,
@@ -19631,6 +21830,7 @@ static inline uint64_t _scalar_bitset_set_list_withcard(uint64_t *words,
     return card;
 }
 
+CROARING_ALLOW_UNALIGNED
 static inline void _scalar_bitset_set_list(uint64_t *words,
                                            const uint16_t *list,
                                            uint64_t length) {
@@ -19656,6 +21856,7 @@ uint64_t bitset_clear_list(uint64_t *words, uint64_t card, const uint16_t *list,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 uint64_t bitset_set_list_withcard(uint64_t *words, uint64_t card,
                                   const uint16_t *list, uint64_t length) {
     if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
@@ -19665,6 +21866,7 @@ uint64_t bitset_set_list_withcard(uint64_t *words, uint64_t card,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 void bitset_set_list(uint64_t *words, const uint16_t *list, uint64_t length) {
     if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
         _asm_bitset_set_list(words, list, length);
@@ -19673,6 +21875,7 @@ void bitset_set_list(uint64_t *words, const uint16_t *list, uint64_t length) {
     }
 }
 #else
+CROARING_ALLOW_UNALIGNED
 uint64_t bitset_clear_list(uint64_t *words, uint64_t card, const uint16_t *list,
                            uint64_t length) {
     uint64_t offset, load, newload, pos, index;
@@ -19690,6 +21893,7 @@ uint64_t bitset_clear_list(uint64_t *words, uint64_t card, const uint16_t *list,
     return card;
 }
 
+CROARING_ALLOW_UNALIGNED
 uint64_t bitset_set_list_withcard(uint64_t *words, uint64_t card,
                                   const uint16_t *list, uint64_t length) {
     uint64_t offset, load, newload, pos, index;
@@ -19707,6 +21911,7 @@ uint64_t bitset_set_list_withcard(uint64_t *words, uint64_t card,
     return card;
 }
 
+CROARING_ALLOW_UNALIGNED
 void bitset_set_list(uint64_t *words, const uint16_t *list, uint64_t length) {
     uint64_t offset, load, newload, pos, index;
     const uint16_t *end = list + length;
@@ -19726,6 +21931,7 @@ void bitset_set_list(uint64_t *words, const uint16_t *list, uint64_t length) {
 /* flip specified bits */
 /* TODO: consider whether worthwhile to make an asm version */
 
+CROARING_ALLOW_UNALIGNED
 uint64_t bitset_flip_list_withcard(uint64_t *words, uint64_t card,
                                    const uint16_t *list, uint64_t length) {
     uint64_t offset, load, newload, pos, index;
@@ -19780,7 +21986,7 @@ void bitset_flip_list(uint64_t *words, const uint16_t *list, uint64_t length) {
 #ifdef __cplusplus
 extern "C" {
 namespace roaring {
-namespace internal {
+namespace api {
 #endif
 
 extern inline void bitset_print(const bitset_t *b);
@@ -19859,14 +22065,21 @@ void bitset_shift_left(bitset_t *bitset, size_t s) {
     size_t extra_words = s / 64;
     int inword_shift = s % 64;
     size_t as = bitset->arraysize;
+    if (as == 0) {
+        return;  // no bits to shift
+    }
     if (inword_shift == 0) {
-        bitset_resize(bitset, as + extra_words, false);
+        if (!bitset_resize(bitset, as + extra_words, false)) {
+            return;
+        }
         // could be done with a memmove
         for (size_t i = as + extra_words; i > extra_words; i--) {
             bitset->array[i - 1] = bitset->array[i - 1 - extra_words];
         }
     } else {
-        bitset_resize(bitset, as + extra_words + 1, true);
+        if (!bitset_resize(bitset, as + extra_words + 1, true)) {
+            return;
+        }
         bitset->array[as + extra_words] =
             bitset->array[as - 1] >> (64 - inword_shift);
         for (size_t i = as + extra_words; i >= extra_words + 2; i--) {
@@ -19885,6 +22098,11 @@ void bitset_shift_right(bitset_t *bitset, size_t s) {
     size_t extra_words = s / 64;
     int inword_shift = s % 64;
     size_t as = bitset->arraysize;
+    if (extra_words >= as) {
+        // every bit is shifted out
+        bitset_resize(bitset, 0, false);
+        return;
+    }
     if (inword_shift == 0) {
         // could be done with a memmove
         for (size_t i = 0; i < as - extra_words; i++) {
@@ -20242,12 +22460,10 @@ bool bitset_trim(bitset_t *bitset) {
             break;
     }
     if (bitset->capacity == newsize) return true;  // nothing to do
-    uint64_t *newarray;
-    if ((newarray = (uint64_t *)roaring_realloc(
-             bitset->array, sizeof(uint64_t) * newsize)) == NULL) {
-        return false;
-    }
-    bitset->array = newarray;
+    bool shrunk;
+    bitset->array = (uint64_t *)croaring_realloc_shrink(
+        bitset->array, sizeof(uint64_t) * newsize, &shrunk);
+    if (!shrunk) return false;
     bitset->capacity = newsize;
     bitset->arraysize = newsize;
     return true;
@@ -20256,7 +22472,7 @@ bool bitset_trim(bitset_t *bitset) {
 #ifdef __cplusplus
 }
 }
-}  // extern "C" { namespace roaring { namespace internal {
+}  // extern "C" { namespace roaring { namespace api {
 #endif
 
 #line 1 "submodules/CRoaring/src/containers/array.c"
@@ -20368,40 +22584,40 @@ void array_container_offset(const array_container_t *c, container_t **loc,
 
     top = (1 << 16) - offset;
 
-    lo_cap = count_less(c->array, c->cardinality, top);
+    const uint16_t *array = c->array;
+    lo_cap = count_less(array, c->cardinality, top);
     if (loc && lo_cap) {
         lo = array_container_create_given_capacity(lo_cap);
+        uint16_t *out = lo->array;
         for (int i = 0; i < lo_cap; ++i) {
-            array_container_add(lo, c->array[i] + offset);
+            out[i] = array[i] + offset;
         }
+        lo->cardinality = lo_cap;
         *loc = (container_t *)lo;
     }
 
     hi_cap = c->cardinality - lo_cap;
     if (hic && hi_cap) {
         hi = array_container_create_given_capacity(hi_cap);
-        for (int i = lo_cap; i < c->cardinality; ++i) {
-            array_container_add(hi, c->array[i] + offset);
+        uint16_t *out = hi->array;
+        for (int i = 0; i < hi_cap; ++i) {
+            out[i] = array[lo_cap + i] + offset;
         }
+        hi->cardinality = hi_cap;
         *hic = (container_t *)hi;
     }
 }
 
 int array_container_shrink_to_fit(array_container_t *src) {
-    if (src->cardinality == src->capacity) return 0;  // nothing to do
-    int savings = src->capacity - src->cardinality;
-    src->capacity = src->cardinality;
-    if (src->capacity ==
-        0) {  // we do not want to rely on realloc for zero allocs
-        roaring_free(src->array);
-        src->array = NULL;
-    } else {
-        uint16_t *oldarray = src->array;
-        src->array = (uint16_t *)roaring_realloc(
-            oldarray, src->capacity * sizeof(uint16_t));
-        if (src->array == NULL) roaring_free(oldarray);  // should never happen?
-    }
-    return savings;
+    int32_t cardinality = src->cardinality;
+    int32_t capacity = src->capacity;
+    if (cardinality == capacity) return 0;  // nothing to do
+    bool shrunk;
+    src->array = (uint16_t *)croaring_realloc_shrink(
+        src->array, cardinality * sizeof(uint16_t), &shrunk);
+    if (!shrunk) return 0;
+    src->capacity = cardinality;
+    return (capacity - cardinality) * (int)sizeof(uint16_t);
 }
 
 /* Free memory. */
@@ -20444,6 +22660,7 @@ void array_container_grow(array_container_t *container, int32_t min,
 }
 
 /* Copy one container into another. We assume that they are distinct. */
+CROARING_ALLOW_UNALIGNED
 void array_container_copy(const array_container_t *src,
                           array_container_t *dst) {
     const int32_t cardinality = src->cardinality;
@@ -20488,7 +22705,14 @@ void array_container_andnot(const array_container_t *array_1,
     if (out->capacity < array_1->cardinality)
         array_container_grow(out, array_1->cardinality, false);
 #if CROARING_IS_X64
-    if ((croaring_hardware_support() & ROARING_SUPPORTS_AVX2) &&
+    // difference_vector16 only vectorizes while 8 values remain on each
+    // side, and loses to the galloping scalar code when one side is
+    // much shorter.
+    const int32_t card_1 = array_1->cardinality, card_2 = array_2->cardinality;
+    const int32_t card_min = card_1 < card_2 ? card_1 : card_2;
+    const int32_t card_max = card_1 < card_2 ? card_2 : card_1;
+    const bool skewed = card_min < 8 || card_min * 128 < card_max;
+    if (!skewed && (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) &&
         (out != array_1) && (out != array_2)) {
         out->cardinality = difference_vector16(
             array_1->array, array_1->cardinality, array_2->array,
@@ -20520,7 +22744,9 @@ void array_container_xor(const array_container_t *array_1,
     }
 
 #if CROARING_IS_X64
-    if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
+    if (!(card_1 * CROARING_SKEWED_VECTOR_MERGE_RATIO < card_2 ||
+          card_2 * CROARING_SKEWED_VECTOR_MERGE_RATIO < card_1) &&
+        (croaring_hardware_support() & ROARING_SUPPORTS_AVX2)) {
         out->cardinality =
             xor_vector16(array_1->array, array_1->cardinality, array_2->array,
                          array_2->cardinality, out->array);
@@ -20551,9 +22777,10 @@ void array_container_intersection(const array_container_t *array1,
             min_card = minimum_int32(card_1, card_2);
     const int threshold = 64;  // subject to tuning
 #if CROARING_IS_X64
-    if (out->capacity < min_card) {
-        array_container_grow(out, min_card + sizeof(__m128i) / sizeof(uint16_t),
-                             false);
+    // intersect_vector16 stores eight lanes on a partial match.
+    const int32_t spare = (int32_t)(sizeof(__m128i) / sizeof(uint16_t));
+    if (out->capacity < min_card + spare) {
+        array_container_grow(out, min_card + spare, false);
     }
 #else
     if (out->capacity < min_card) {
@@ -20611,6 +22838,47 @@ int array_container_intersection_cardinality(const array_container_t *array1,
     }
 }
 
+#if CROARING_IS_X64
+// Compares blocks of eight values and sets *index1 and *index2 to the first
+// values not yet compared.
+// We add 1 to the values because pcmpistr treats a zero as the end of the
+// block: only 65535 becomes zero, and it can only be the last value of an
+// array, so it hides no other value. If it is in both arrays, the maxima are
+// equal.
+CROARING_TARGET_AVX2
+CROARING_ALLOW_UNALIGNED
+static bool array_container_intersect_vector16_nonempty(
+    const uint16_t *array1, size_t size1, const uint16_t *array2, size_t size2,
+    size_t *index1, size_t *index2) {
+    size_t i = 0, j = 0;
+    const __m128i one = _mm_set1_epi16(1);
+    const size_t lanes = sizeof(__m128i) / sizeof(uint16_t);
+    while (i + lanes <= size1 && j + lanes <= size2) {
+        const __m128i a = _mm_loadu_si128((const __m128i *)(array1 + i));
+        const __m128i b = _mm_loadu_si128((const __m128i *)(array2 + j));
+        // The carry flag is set when there is at least one match.
+        if (_mm_cmpistrc(_mm_add_epi16(b, one), _mm_add_epi16(a, one),
+                         _SIDD_UWORD_OPS | _SIDD_CMP_EQUAL_ANY)) {
+            return true;
+        }
+
+        const uint16_t max1 = array1[i + lanes - 1];
+        const uint16_t max2 = array2[j + lanes - 1];
+        if (max1 == max2) return true;
+        if (max1 < max2) {
+            i += lanes;
+        } else {
+            j += lanes;
+        }
+    }
+    *index1 = i;
+    *index2 = j;
+    return false;
+}
+CROARING_UNTARGET_AVX2
+#endif
+
+CROARING_ALLOW_UNALIGNED
 bool array_container_intersect(const array_container_t *array1,
                                const array_container_t *array2) {
     int32_t card_1 = array1->cardinality, card_2 = array2->cardinality;
@@ -20622,7 +22890,23 @@ bool array_container_intersect(const array_container_t *array1,
         return intersect_skewed_uint16_nonempty(array2->array, card_2,
                                                 array1->array, card_1);
     } else {
-        // we do not bother vectorizing
+#if CROARING_IS_X64
+        if (card_1 >= 8 && card_2 >= 8) {
+            // Keep an immediate hit on the scalar path, before the feature
+            // gate.
+            if (array1->array[0] == array2->array[0]) return true;
+            if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
+                size_t i = 0, j = 0;
+                if (array_container_intersect_vector16_nonempty(
+                        array1->array, card_1, array2->array, card_2, &i, &j))
+                    return true;
+                if (i == (size_t)card_1 || j == (size_t)card_2) return false;
+                return intersect_uint16_nonempty(
+                    array1->array + i, (size_t)card_1 - i, array2->array + j,
+                    (size_t)card_2 - j);
+            }
+        }
+#endif
         return intersect_uint16_nonempty(array1->array, card_1, array2->array,
                                          card_2);
     }
@@ -20657,6 +22941,15 @@ void array_container_intersection_inplace(array_container_t *src_1,
     }
 }
 
+/* Constant n: one or two vector operations on every compiler. */
+CROARING_ALLOW_UNALIGNED
+static inline void array_put(uint32_t *out, const uint16_t *array,
+                             uint32_t base, size_t n) {
+    for (size_t k = 0; k < n; ++k) {
+        out[k] = base + array[k];
+    }
+}
+
 CROARING_ALLOW_UNALIGNED
 int array_container_to_uint32_array(void *vout, const array_container_t *cont,
                                     uint32_t base) {
@@ -20673,6 +22966,31 @@ int array_container_to_uint32_array(void *vout, const array_container_t *cont,
             vout, cont->array, cont->cardinality, base);
     }
 #endif  // CROARING_IS_X64
+    const size_t cardinality = (size_t)cont->cardinality;
+    const uint16_t *array = cont->array;
+    // Typed stores vectorize on every compiler; all callers but
+    // roaring_bitmap_serialize pass an aligned vout.
+    if (cardinality >= 4 && ((uintptr_t)vout & 3) == 0) {
+        uint32_t *out = (uint32_t *)vout;
+        uint32_t *out_end = out + cardinality;
+        const uint16_t *array_end = array + cardinality;
+        if (cardinality < 8) {  // overlapping writes end at cardinality
+            array_put(out, array, base, 4);
+            array_put(out_end - 4, array_end - 4, base, 4);
+            return (int)cardinality;
+        }
+        const size_t full = cardinality & ~(size_t)15;
+        for (size_t i = 0; i < full; i += 16) {
+            array_put(out + i, array + i, base, 16);
+        }
+        if (cardinality - full > 8) {
+            array_put(out + full, array + full, base, 8);
+        }
+        if (full != cardinality) {
+            array_put(out_end - 8, array_end - 8, base, 8);
+        }
+        return (int)cardinality;
+    }
     int outpos = 0;
     uint32_t *out = (uint32_t *)vout;
     size_t i = 0;
@@ -20712,6 +23030,7 @@ void array_container_printf_as_uint32_array(const array_container_t *v,
 /*
  * Validate the container. Returns true if valid.
  */
+CROARING_ALLOW_UNALIGNED
 bool array_container_validate(const array_container_t *v, const char **reason) {
     if (v->capacity < 0) {
         *reason = "negative capacity";
@@ -20738,13 +23057,15 @@ bool array_container_validate(const array_container_t *v, const char **reason) {
         *reason = "NULL array pointer";
         return false;
     }
-    uint16_t prev = v->array[0];
+    // No early exit, so that compilers can vectorize the loop.
+    const uint16_t *array = v->array;
+    uint16_t out_of_order = 0;
     for (int i = 1; i < v->cardinality; ++i) {
-        if (v->array[i] <= prev) {
-            *reason = "array elements not strictly increasing";
-            return false;
-        }
-        prev = v->array[i];
+        out_of_order |= (uint16_t)(array[i] <= array[i - 1]);
+    }
+    if (out_of_order) {
+        *reason = "array elements not strictly increasing";
+        return false;
     }
 
     return true;
@@ -20752,14 +23073,115 @@ bool array_container_validate(const array_container_t *v, const char **reason) {
 
 /* Compute the number of runs */
 int32_t array_container_number_of_runs(const array_container_t *ac) {
-    // Can SIMD work here?
-    int32_t nr_runs = 0;
-    int32_t prev = -2;
-    for (const uint16_t *p = ac->array; p != ac->array + ac->cardinality; ++p) {
-        if (*p != prev + 1) nr_runs++;
-        prev = *p;
+    return array_container_number_of_runs_up_to(ac, INT32_MAX);
+}
+
+// The limit is checked every ARRAY_RUNS_CHUNK values.
+#define ARRAY_RUNS_CHUNK 256
+
+// Every value starts a run unless it follows its predecessor. The values are
+// strictly increasing, so array[i - 1] + 1 cannot wrap around to a match.
+// Counts the runs started by array[start..card), adding them to runs. The
+// loop has no branch on the data and compilers vectorize it.
+static int32_t scalar_array_number_of_runs_up_to(const uint16_t *array,
+                                                 int32_t card, int32_t start,
+                                                 int32_t runs, int32_t limit) {
+    for (int32_t i = start; i < card;) {
+        int32_t end = card - i > ARRAY_RUNS_CHUNK ? i + ARRAY_RUNS_CHUNK : card;
+        int32_t continuing = 0;
+        for (int32_t j = i; j < end; ++j) {
+            continuing += (array[j] == (uint16_t)(array[j - 1] + 1));
+        }
+        runs += (end - i) - continuing;
+        i = end;
+        if (runs > limit) return runs;
     }
-    return nr_runs;
+    return runs;
+}
+
+#if CROARING_IS_X64
+CROARING_TARGET_AVX2
+// Compilers vectorize the scalar loop, but counting continuations in 16-bit
+// lanes, as here, is 2 to 4 times faster.
+static int32_t avx2_array_number_of_runs_up_to(const uint16_t *array,
+                                               int32_t card, int32_t limit) {
+    const __m256i one = _mm256_set1_epi16(1);
+    int32_t runs = 1;
+    int32_t i = 1;
+    while (card - i >= 16) {
+        int32_t n = card - i;
+        if (n > ARRAY_RUNS_CHUNK) n = ARRAY_RUNS_CHUNK;
+        n &= ~15;
+        // each lane counts at most ARRAY_RUNS_CHUNK / 16 continuations
+        __m256i continuing = _mm256_setzero_si256();
+        for (int32_t j = i; j < i + n; j += 16) {
+            __m256i cur = _mm256_loadu_si256((const __m256i *)(array + j));
+            __m256i prev = _mm256_loadu_si256((const __m256i *)(array + j - 1));
+            continuing = _mm256_sub_epi16(
+                continuing,
+                _mm256_cmpeq_epi16(cur, _mm256_add_epi16(prev, one)));
+        }
+        // the lanes fit in their low bytes
+        __m256i sums = _mm256_sad_epu8(continuing, _mm256_setzero_si256());
+        __m128i t = _mm_add_epi64(_mm256_castsi256_si128(sums),
+                                  _mm256_extracti128_si256(sums, 1));
+        runs += n - (int32_t)(_mm_cvtsi128_si64(t) + _mm_extract_epi64(t, 1));
+        i += n;
+        if (runs > limit) return runs;
+    }
+    return scalar_array_number_of_runs_up_to(array, card, i, runs, limit);
+}
+CROARING_UNTARGET_AVX2
+#elif defined(CROARING_USENEON)
+static int32_t neon_array_number_of_runs_up_to(const uint16_t *array,
+                                               int32_t card, int32_t limit) {
+    const uint16x8_t one = vdupq_n_u16(1);
+    int32_t runs = 1;
+    int32_t i = 1;
+    while (card - i >= 8) {
+        int32_t n = card - i;
+        if (n > ARRAY_RUNS_CHUNK) n = ARRAY_RUNS_CHUNK;
+        n &= ~7;
+        // each lane counts at most ARRAY_RUNS_CHUNK / 8 continuations
+        uint16x8_t continuing = vdupq_n_u16(0);
+        for (int32_t j = i; j < i + n; j += 8) {
+            uint16x8_t cur = vld1q_u16(array + j);
+            uint16x8_t prev = vld1q_u16(array + j - 1);
+            continuing =
+                vsubq_u16(continuing, vceqq_u16(cur, vaddq_u16(prev, one)));
+        }
+        uint64x2_t sums = vpaddlq_u32(vpaddlq_u16(continuing));
+        runs +=
+            n - (int32_t)(vgetq_lane_u64(sums, 0) + vgetq_lane_u64(sums, 1));
+        i += n;
+        if (runs > limit) return runs;
+    }
+    return scalar_array_number_of_runs_up_to(array, card, i, runs, limit);
+}
+#endif
+
+int32_t array_container_number_of_runs_up_to(const array_container_t *ac,
+                                             int32_t limit) {
+    const uint16_t *array = ac->array;
+    const int32_t card = ac->cardinality;
+    if (card < 16) {
+        // Too short for vectors; many containers are tiny, so this path
+        // skips the dispatch.
+        if (card == 0) return 0;
+        int32_t runs = card;
+        for (int32_t i = 1; i < card; ++i) {
+            runs -= (array[i] == (uint16_t)(array[i - 1] + 1));
+        }
+        return runs;
+    }
+#if CROARING_IS_X64
+    if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
+        return avx2_array_number_of_runs_up_to(array, card, limit);
+    }
+#elif defined(CROARING_USENEON)
+    return neon_array_number_of_runs_up_to(array, card, limit);
+#endif
+    return scalar_array_number_of_runs_up_to(array, card, 1, 1, limit);
 }
 
 /**
@@ -20768,11 +23190,20 @@ int32_t array_container_number_of_runs(const array_container_t *ac) {
  * array_container_size_in_bytes(container).
  *
  */
+CROARING_ALLOW_UNALIGNED
 int32_t array_container_write(const array_container_t *container, char *buf) {
+#if CROARING_IS_BIG_ENDIAN
+    for (int32_t i = 0; i < container->cardinality; ++i) {
+        uint16_t v_le = croaring_htole16(container->array[i]);
+        memcpy(buf + i * sizeof(uint16_t), &v_le, sizeof(uint16_t));
+    }
+#else
     memcpy(buf, container->array, container->cardinality * sizeof(uint16_t));
+#endif
     return array_container_size_in_bytes(container);
 }
 
+CROARING_ALLOW_UNALIGNED
 bool array_container_is_subset(const array_container_t *container1,
                                const array_container_t *container2) {
     if (container1->cardinality > container2->cardinality) {
@@ -20802,11 +23233,20 @@ int32_t array_container_read(int32_t cardinality, array_container_t *container,
         array_container_grow(container, cardinality, false);
     }
     container->cardinality = cardinality;
+#if CROARING_IS_BIG_ENDIAN
+    for (int32_t i = 0; i < cardinality; ++i) {
+        uint16_t v_le;
+        memcpy(&v_le, buf + i * sizeof(uint16_t), sizeof(uint16_t));
+        container->array[i] = croaring_letoh16(v_le);
+    }
+#else
     memcpy(container->array, buf, container->cardinality * sizeof(uint16_t));
+#endif
 
     return array_container_size_in_bytes(container);
 }
 
+CROARING_ALLOW_UNALIGNED
 bool array_container_iterate(const array_container_t *cont, uint32_t base,
                              roaring_iterator iterator, void *ptr) {
     for (int i = 0; i < cont->cardinality; i++)
@@ -20814,6 +23254,7 @@ bool array_container_iterate(const array_container_t *cont, uint32_t base,
     return true;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool array_container_iterate64(const array_container_t *cont, uint32_t base,
                                roaring_iterator64 iterator, uint64_t high_bits,
                                void *ptr) {
@@ -20886,8 +23327,7 @@ void bitset_container_set_all(bitset_container_t *bitset) {
     bitset->cardinality = (1 << 16);
 }
 
-/* Create a new bitset. Return NULL in case of failure. */
-bitset_container_t *bitset_container_create(void) {
+static bitset_container_t *bitset_container_allocate(void) {
     bitset_container_t *bitset =
         (bitset_container_t *)roaring_malloc(sizeof(bitset_container_t));
 
@@ -20912,11 +23352,28 @@ bitset_container_t *bitset_container_create(void) {
         roaring_free(bitset);
         return NULL;
     }
-    bitset_container_clear(bitset);
+    return bitset;
+}
+
+/* Create a new bitset. Return NULL in case of failure. */
+bitset_container_t *bitset_container_create(void) {
+    bitset_container_t *bitset = bitset_container_allocate();
+    if (bitset) {
+        bitset_container_clear(bitset);
+    }
+    return bitset;
+}
+
+bitset_container_t *bitset_container_create_uninitialized(void) {
+    bitset_container_t *bitset = bitset_container_allocate();
+    if (bitset) {
+        bitset->cardinality = 0;
+    }
     return bitset;
 }
 
 /* Copy one container into another. We assume that they are distinct. */
+CROARING_ALLOW_UNALIGNED
 void bitset_container_copy(const bitset_container_t *source,
                            bitset_container_t *dest) {
     dest->cardinality = source->cardinality;
@@ -21001,16 +23458,18 @@ void bitset_container_offset(const bitset_container_t *c, container_t **loc,
     i = offset % 64;
     end = 1024 - b;
 
+    const uint64_t *words = c->words;
     if (loc != NULL) {
         bc = bitset_container_create();
+        uint64_t *out = bc->words + b;
         if (i == 0) {
-            memcpy(bc->words + b, c->words, 8 * end);
+            memcpy(out, words, 8 * end);
         } else {
-            bc->words[b] = c->words[0] << i;
+            out[0] = words[0] << i;
             for (uint32_t k = 1; k < end; ++k) {
-                val = c->words[k] << i;
-                val |= c->words[k - 1] >> (64 - i);
-                bc->words[b + k] = val;
+                val = words[k] << i;
+                val |= words[k - 1] >> (64 - i);
+                out[k] = val;
             }
         }
 
@@ -21035,15 +23494,16 @@ void bitset_container_offset(const bitset_container_t *c, container_t **loc,
         bc = bitset_container_create();
     }
 
+    uint64_t *out = bc->words;
     if (i == 0) {
-        memcpy(bc->words, c->words + end, 8 * b);
+        memcpy(out, words + end, 8 * b);
     } else {
         for (uint32_t k = end; k < 1024; ++k) {
-            val = c->words[k] << i;
-            val |= c->words[k - 1] >> (64 - i);
-            bc->words[k - end] = val;
+            val = words[k] << i;
+            val |= words[k - 1] >> (64 - i);
+            out[k - end] = val;
         }
-        bc->words[b] = c->words[1023] >> (64 - i);
+        out[b] = words[1023] >> (64 - i);
     }
 
     bc->cardinality = bitset_container_compute_cardinality(bc);
@@ -21061,13 +23521,15 @@ void bitset_container_set_range(bitset_container_t *bitset, uint32_t begin,
         bitset_container_compute_cardinality(bitset);  // could be smarter
 }
 
+CROARING_ALLOW_UNALIGNED
 bool bitset_container_intersect(const bitset_container_t *src_1,
                                 const bitset_container_t *src_2) {
     // could vectorize, but this is probably already quite fast in practice
     const uint64_t *__restrict__ words_1 = src_1->words;
     const uint64_t *__restrict__ words_2 = src_2->words;
     for (int i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; i++) {
-        if ((words_1[i] & words_2[i]) != 0) return true;
+        const uint64_t w1 = croaring_loadu_u64(words_1 + i);
+        if ((w1 & croaring_loadu_u64(words_2 + i)) != 0) return true;
     }
     return false;
 }
@@ -21080,6 +23542,7 @@ bool bitset_container_intersect(const bitset_container_t *src_1,
 #define WORDS_IN_AVX512_REG sizeof(__m512i) / sizeof(uint64_t)
 #endif
 /* Get the number of bits set (force computation) */
+CROARING_ALLOW_UNALIGNED
 static inline int _scalar_bitset_container_compute_cardinality(
     const bitset_container_t *bitset) {
     const uint64_t *words = bitset->words;
@@ -21138,6 +23601,7 @@ int bitset_container_compute_cardinality(const bitset_container_t *bitset) {
 #else  // CROARING_IS_X64
 
 /* Get the number of bits set (force computation) */
+CROARING_ALLOW_UNALIGNED
 int bitset_container_compute_cardinality(const bitset_container_t *bitset) {
     const uint64_t *words = bitset->words;
     int32_t sum = 0;
@@ -21337,36 +23801,36 @@ CROARING_UNTARGET_AVX512
          i < BITSET_CONTAINER_SIZE_IN_WORDS / (CROARING_WORDS_IN_AVX2_REG);             \
          i += innerloop) {                                                     \
       __m256i A1, A2, AO;                                                      \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1));                     \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2));                     \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1));                     \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2));                     \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)out, AO);                                 \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1 + 32));                \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2 + 32));                \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1 + 32));                \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2 + 32));                \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)(out + 32), AO);                          \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1 + 64));                \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2 + 64));                \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1 + 64));                \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2 + 64));                \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)(out + 64), AO);                          \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1 + 96));                \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2 + 96));                \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1 + 96));                \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2 + 96));                \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)(out + 96), AO);                          \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1 + 128));               \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2 + 128));               \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1 + 128));               \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2 + 128));               \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)(out + 128), AO);                         \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1 + 160));               \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2 + 160));               \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1 + 160));               \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2 + 160));               \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)(out + 160), AO);                         \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1 + 192));               \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2 + 192));               \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1 + 192));               \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2 + 192));               \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)(out + 192), AO);                         \
-      A1 = _mm256_lddqu_si256((const __m256i *)(words_1 + 224));               \
-      A2 = _mm256_lddqu_si256((const __m256i *)(words_2 + 224));               \
+      A1 = _mm256_loadu_si256((const __m256i *)(words_1 + 224));               \
+      A2 = _mm256_loadu_si256((const __m256i *)(words_2 + 224));               \
       AO = avx_intrinsic(A2, A1);                                              \
       _mm256_storeu_si256((__m256i *)(out + 224), AO);                         \
       out += 256;                                                              \
@@ -21476,6 +23940,7 @@ CROARING_UNTARGET_AVX2
 
 #define SCALAR_BITSET_CONTAINER_FN(opname, opsymbol, avx_intrinsic,            \
                                    neon_intrinsic)                             \
+  CROARING_ALLOW_UNALIGNED                                                               \
   static inline int _scalar_bitset_container_##opname(const bitset_container_t *src_1,       \
                                         const bitset_container_t *src_2,       \
                                         bitset_container_t *dst) {             \
@@ -21494,6 +23959,7 @@ CROARING_UNTARGET_AVX2
     dst->cardinality = sum;                                                    \
     return dst->cardinality;                                                   \
   }                                                                            \
+  CROARING_ALLOW_UNALIGNED                                                               \
   static inline int _scalar_bitset_container_##opname##_nocard(                              \
       const bitset_container_t *src_1, const bitset_container_t *src_2,        \
       bitset_container_t *dst) {                                               \
@@ -21506,6 +23972,7 @@ CROARING_UNTARGET_AVX2
     dst->cardinality = BITSET_UNKNOWN_CARDINALITY;                             \
     return dst->cardinality;                                                   \
   }                                                                            \
+  CROARING_ALLOW_UNALIGNED                                                               \
   static inline int _scalar_bitset_container_##opname##_justcard(                            \
       const bitset_container_t *src_1, const bitset_container_t *src_2) {      \
     const uint64_t *__restrict__ words_1 = src_1->words;                       \
@@ -21608,6 +24075,7 @@ SCALAR_BITSET_CONTAINER_FN(andnot, &~, _mm256_andnot_si256, vbicq_u64)
 #elif defined(CROARING_USENEON)
 
 #define CROARING_BITSET_CONTAINER_FN(opname, opsymbol, avx_intrinsic, neon_intrinsic)  \
+CROARING_ALLOW_UNALIGNED                                                      \
 int bitset_container_##opname(const bitset_container_t *src_1,                \
                               const bitset_container_t *src_2,                \
                               bitset_container_t *dst) {                      \
@@ -21644,6 +24112,7 @@ int bitset_container_##opname(const bitset_container_t *src_1,                \
     dst->cardinality = vgetq_lane_u64(n, 0) + vgetq_lane_u64(n, 1);           \
     return dst->cardinality;                                                  \
 }                                                                             \
+CROARING_ALLOW_UNALIGNED                                                      \
 int bitset_container_##opname##_nocard(const bitset_container_t *src_1,       \
                                        const bitset_container_t *src_2,       \
                                              bitset_container_t *dst) {       \
@@ -21663,6 +24132,7 @@ int bitset_container_##opname##_nocard(const bitset_container_t *src_1,       \
     dst->cardinality = BITSET_UNKNOWN_CARDINALITY;                            \
     return dst->cardinality;                                                  \
 }                                                                             \
+CROARING_ALLOW_UNALIGNED                                                      \
 int bitset_container_##opname##_justcard(const bitset_container_t *src_1,     \
                                          const bitset_container_t *src_2) {   \
     const uint64_t * __restrict__ words_1 = src_1->words;                     \
@@ -21696,6 +24166,7 @@ int bitset_container_##opname##_justcard(const bitset_container_t *src_1,     \
 #else
 
 #define CROARING_BITSET_CONTAINER_FN(opname, opsymbol, avx_intrinsic, neon_intrinsic)  \
+CROARING_ALLOW_UNALIGNED                                                  \
 int bitset_container_##opname(const bitset_container_t *src_1,            \
                               const bitset_container_t *src_2,            \
                               bitset_container_t *dst) {                  \
@@ -21714,6 +24185,7 @@ int bitset_container_##opname(const bitset_container_t *src_1,            \
     dst->cardinality = sum;                                               \
     return dst->cardinality;                                              \
 }                                                                         \
+CROARING_ALLOW_UNALIGNED                                                  \
 int bitset_container_##opname##_nocard(const bitset_container_t *src_1,   \
                                        const bitset_container_t *src_2,   \
                                        bitset_container_t *dst) {         \
@@ -21726,6 +24198,7 @@ int bitset_container_##opname##_nocard(const bitset_container_t *src_1,   \
     dst->cardinality = BITSET_UNKNOWN_CARDINALITY;                        \
     return dst->cardinality;                                              \
 }                                                                         \
+CROARING_ALLOW_UNALIGNED                                                  \
 int bitset_container_##opname##_justcard(const bitset_container_t *src_1, \
                               const bitset_container_t *src_2) {          \
     const uint64_t * __restrict__ words_1 = src_1->words;                 \
@@ -21764,7 +24237,11 @@ int bitset_container_to_uint32_array(
 #if CROARING_IS_X64
    int support = croaring_hardware_support();
 #if CROARING_COMPILER_SUPPORTS_AVX512
-   if(( support & ROARING_SUPPORTS_AVX512 ) &&  (bc->cardinality >= 8192))  // heuristic
+   // Unlike the AVX2 kernel, the AVX-512 one needs no cardinality heuristic:
+   // it skips empty words and only stores the blocks that carry a value, so it
+   // beat the scalar loop at every cardinality measured from 16 to 65536 (on
+   // an Emerald Rapids Xeon, 1.3x at 512 values, 6x at 4096, 7.5x at 8192).
+   if( support & ROARING_SUPPORTS_AVX512 )
 		return (int) bitset_extract_setbits_avx512(bc->words,
                 BITSET_CONTAINER_SIZE_IN_WORDS, out, bc->cardinality, base);
    else
@@ -21832,6 +24309,7 @@ void bitset_container_printf_as_uint32_array(const bitset_container_t * v, uint3
 /*
  * Validate the container. Returns true if valid.
  */
+CROARING_ALLOW_UNALIGNED
 bool bitset_container_validate(const bitset_container_t *v, const char **reason) {
     if (v->words == NULL) {
         *reason = "words is NULL";
@@ -21854,28 +24332,167 @@ bool bitset_container_validate(const bitset_container_t *v, const char **reason)
 }
 
 
-// TODO: use the fast lower bound, also
-int bitset_container_number_of_runs(bitset_container_t *bc) {
-  int num_runs = 0;
-  uint64_t next_word = bc->words[0];
+int bitset_container_number_of_runs(const bitset_container_t *bc) {
+    return bitset_container_number_of_runs_up_to(bc, INT32_MAX);
+}
 
-  for (int i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS-1; ++i) {
-    uint64_t word = next_word;
-    next_word = bc->words[i+1];
-    num_runs += roaring_hamming((~word) & (word << 1)) + ( (word >> 63) & ~next_word);
-  }
+// Counts run starts: set bits whose preceding bit (possibly the top bit of
+// the previous word) is clear. Blocks of 8 empty words are skipped: OR-ing 8
+// words is cheaper than counting them and, unlike a per-word check, adds no
+// unpredictable branch. The limit is checked once per block, so the exact
+// count does not get slower.
+static int32_t scalar_bitset_container_number_of_runs_up_to(
+    const bitset_container_t *bc, int32_t limit) {
+    const uint64_t *words = bc->words;
+    int32_t num_runs = 0;
+    uint64_t carry = 0;  // top bit of the previous word
+    for (int i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; i += 8) {
+        const uint64_t *b = words + i;
+        if ((b[0] | b[1] | b[2] | b[3] | b[4] | b[5] | b[6] | b[7]) == 0) {
+            carry = 0;
+            continue;
+        }
+        for (int j = 0; j < 8; j++) {
+            uint64_t word = b[j];
+            num_runs += roaring_hamming(word & ~((word << 1) | carry));
+            carry = word >> 63;
+        }
+        if (num_runs > limit) return num_runs;
+    }
+    return num_runs;
+}
 
-  uint64_t word = next_word;
-  num_runs += roaring_hamming((~word) & (word << 1));
-  if((word & 0x8000000000000000ULL) != 0)
-    num_runs++;
-  return num_runs;
+#if CROARING_IS_X64
+// The SIMD versions below load the words preceding each vector by an
+// unaligned load one word back, so that the carry (the top bit of the
+// previous word) needs no state; only the first vector, which has no
+// preceding word, builds its predecessors by a permutation. The limit is
+// checked every 64 words.
+
+CROARING_TARGET_AVX2
+// Run starts of v, given the words p that precede each of its words.
+static inline __m256i avx2_run_starts(__m256i v, __m256i p) {
+    return _mm256_andnot_si256(
+        _mm256_or_si256(_mm256_slli_epi64(v, 1), _mm256_srli_epi64(p, 63)), v);
+}
+
+// Number of set bits of each byte of v (at most 8).
+static inline __m256i avx2_popcount_bytes(__m256i v) {
+    const __m256i lookup =
+        _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1,
+                         1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    const __m256i low_mask = _mm256_set1_epi8(0x0f);
+    const __m256i lo = _mm256_and_si256(v, low_mask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+    return _mm256_add_epi8(_mm256_shuffle_epi8(lookup, lo),
+                           _mm256_shuffle_epi8(lookup, hi));
+}
+
+// Like the scalar version, it skips blocks of 8 empty words: with AVX2 this
+// remains a win on sparse bitsets and costs about 10% on dense ones.
+static int32_t avx2_bitset_container_number_of_runs_up_to(
+    const bitset_container_t *bc, int32_t limit) {
+    const uint64_t *words = bc->words;
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)words);
+    __m256i p0 =
+        _mm256_blend_epi32(_mm256_permute4x64_epi64(v0, 0x90), zero, 0x03);
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(words + 4));
+    __m256i p1 = _mm256_loadu_si256((const __m256i *)(words + 3));
+    // byte counters: each block adds at most 16 to a byte, so 8 blocks fit
+    __m256i counts = _mm256_add_epi8(avx2_popcount_bytes(avx2_run_starts(v0, p0)),
+                                     avx2_popcount_bytes(avx2_run_starts(v1, p1)));
+    __m256i total = zero;
+    int32_t num_runs = 0;
+    for (int i = 8; i < BITSET_CONTAINER_SIZE_IN_WORDS; i += 64) {
+        int end = i + 64 < BITSET_CONTAINER_SIZE_IN_WORDS
+                      ? i + 64
+                      : BITSET_CONTAINER_SIZE_IN_WORDS;
+        for (int j = i; j < end; j += 8) {
+            v0 = _mm256_loadu_si256((const __m256i *)(words + j));
+            v1 = _mm256_loadu_si256((const __m256i *)(words + j + 4));
+            __m256i any = _mm256_or_si256(v0, v1);
+            if (_mm256_testz_si256(any, any)) continue;
+            p0 = _mm256_loadu_si256((const __m256i *)(words + j - 1));
+            p1 = _mm256_loadu_si256((const __m256i *)(words + j + 3));
+            counts = _mm256_add_epi8(
+                counts,
+                _mm256_add_epi8(avx2_popcount_bytes(avx2_run_starts(v0, p0)),
+                                avx2_popcount_bytes(avx2_run_starts(v1, p1))));
+        }
+        total = _mm256_add_epi64(total, _mm256_sad_epu8(counts, zero));
+        counts = zero;
+        __m128i t = _mm_add_epi64(_mm256_castsi256_si128(total),
+                                  _mm256_extracti128_si256(total, 1));
+        num_runs = (int32_t)(_mm_cvtsi128_si64(t) + _mm_extract_epi64(t, 1));
+        if (num_runs > limit) return num_runs;
+    }
+    return num_runs;
+}
+CROARING_UNTARGET_AVX2
+
+#if CROARING_COMPILER_SUPPORTS_AVX512
+CROARING_TARGET_AVX512
+static inline __m512i avx512_run_starts(__m512i v, __m512i p) {
+    return _mm512_andnot_si512(
+        _mm512_or_si512(_mm512_slli_epi64(v, 1), _mm512_srli_epi64(p, 63)), v);
+}
+
+static int32_t avx512_bitset_container_number_of_runs_up_to(
+    const bitset_container_t *bc, int32_t limit) {
+    const uint64_t *words = bc->words;
+    __m512i v = _mm512_loadu_si512(words);
+    // words[-1..6], with zero for words[-1]
+    __m512i p = _mm512_alignr_epi64(v, _mm512_setzero_si512(), 7);
+    __m512i total = _mm512_popcnt_epi64(avx512_run_starts(v, p));
+    int32_t num_runs = 0;
+    for (int i = 8; i < BITSET_CONTAINER_SIZE_IN_WORDS; i += 64) {
+        int end = i + 64 < BITSET_CONTAINER_SIZE_IN_WORDS
+                      ? i + 64
+                      : BITSET_CONTAINER_SIZE_IN_WORDS;
+        for (int j = i; j < end; j += 8) {
+            v = _mm512_loadu_si512(words + j);
+            p = _mm512_loadu_si512(words + j - 1);
+            total = _mm512_add_epi64(total,
+                                     _mm512_popcnt_epi64(avx512_run_starts(v, p)));
+        }
+        num_runs = (int32_t)simd_sum_epu64(total);
+        if (num_runs > limit) return num_runs;
+    }
+    return num_runs;
+}
+CROARING_UNTARGET_AVX512
+#endif  // CROARING_COMPILER_SUPPORTS_AVX512
+#endif  // CROARING_IS_X64
+
+int32_t bitset_container_number_of_runs_up_to(const bitset_container_t *bc,
+                                              int32_t limit) {
+#if CROARING_IS_X64
+    int support = croaring_hardware_support();
+#if CROARING_COMPILER_SUPPORTS_AVX512
+    if (support & ROARING_SUPPORTS_AVX512) {
+        return avx512_bitset_container_number_of_runs_up_to(bc, limit);
+    }
+#endif  // CROARING_COMPILER_SUPPORTS_AVX512
+    if (support & ROARING_SUPPORTS_AVX2) {
+        return avx2_bitset_container_number_of_runs_up_to(bc, limit);
+    }
+#endif  // CROARING_IS_X64
+    return scalar_bitset_container_number_of_runs_up_to(bc, limit);
 }
 
 
+CROARING_ALLOW_UNALIGNED
 int32_t bitset_container_write(const bitset_container_t *container,
                                   char *buf) {
+#if CROARING_IS_BIG_ENDIAN
+	for (int32_t i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; ++i) {
+		uint64_t w_le = croaring_htole64(container->words[i]);
+		memcpy(buf + i * sizeof(uint64_t), &w_le, sizeof(uint64_t));
+	}
+#else
 	memcpy(buf, container->words, BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t));
+#endif
 	return bitset_container_size_in_bytes(container);
 }
 
@@ -21883,10 +24500,19 @@ int32_t bitset_container_write(const bitset_container_t *container,
 int32_t bitset_container_read(int32_t cardinality, bitset_container_t *container,
 		const char *buf)  {
 	container->cardinality = cardinality;
+#if CROARING_IS_BIG_ENDIAN
+	for (int32_t i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; ++i) {
+		uint64_t w_le;
+		memcpy(&w_le, buf + i * sizeof(uint64_t), sizeof(uint64_t));
+		container->words[i] = croaring_letoh64(w_le);
+	}
+#else
 	memcpy(container->words, buf, BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t));
+#endif
 	return bitset_container_size_in_bytes(container);
 }
 
+CROARING_ALLOW_UNALIGNED
 bool bitset_container_iterate(const bitset_container_t *cont, uint32_t base, roaring_iterator iterator, void *ptr) {
   for (int32_t i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; ++i ) {
     uint64_t w = cont->words[i];
@@ -21901,6 +24527,7 @@ bool bitset_container_iterate(const bitset_container_t *cont, uint32_t base, roa
   return true;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool bitset_container_iterate64(const bitset_container_t *cont, uint32_t base, roaring_iterator64 iterator, uint64_t high_bits, void *ptr) {
   for (int32_t i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; ++i ) {
     uint64_t w = cont->words[i];
@@ -21979,6 +24606,7 @@ bool bitset_container_equals(const bitset_container_t *container1, const bitset_
                 BITSET_CONTAINER_SIZE_IN_WORDS*sizeof(uint64_t)) == 0;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool bitset_container_is_subset(const bitset_container_t *container1,
                           const bitset_container_t *container2) {
     if((container1->cardinality != BITSET_UNKNOWN_CARDINALITY) && (container2->cardinality != BITSET_UNKNOWN_CARDINALITY)) {
@@ -21987,49 +24615,91 @@ bool bitset_container_is_subset(const bitset_container_t *container1,
         }
     }
     for(int32_t i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; ++i ) {
-		if((container1->words[i] & container2->words[i]) != container1->words[i]) {
+		const uint64_t w = croaring_loadu_u64(container1->words + i);
+		if((w & croaring_loadu_u64(container2->words + i)) != w) {
 			return false;
 		}
 	}
 	return true;
 }
 
-bool bitset_container_select(const bitset_container_t *container, uint32_t *start_rank, uint32_t rank, uint32_t *element) {
+// Returns the position of the set bit of rank r (0-based) in w. Requires
+// r < roaring_hamming(w). Narrowing with popcounts compiles to conditional
+// moves, avoiding a mispredicted exit from a bit-by-bit loop.
+static inline uint32_t bitset_select_in_word(uint64_t w, uint32_t r) {
+    uint32_t pos = 0;
+    uint32_t c = roaring_hamming(w & 0xFFFFFFFF);
+    if (r >= c) {
+        r -= c;
+        w >>= 32;
+        pos += 32;
+    }
+    c = roaring_hamming(w & 0xFFFF);
+    if (r >= c) {
+        r -= c;
+        w >>= 16;
+        pos += 16;
+    }
+    c = roaring_hamming(w & 0xFF);
+    if (r >= c) {
+        r -= c;
+        w >>= 8;
+        pos += 8;
+    }
+    for (; r > 0; r--) {
+        w &= w - 1;
+    }
+    return pos + roaring_trailing_zeroes(w);
+}
+
+CROARING_ALLOW_UNALIGNED
+bool bitset_container_select(const bitset_container_t *container,
+                             uint32_t *start_rank, uint32_t rank,
+                             uint32_t *element) {
     int card = bitset_container_cardinality(container);
-    if(rank >= *start_rank + card) {
+    if ((uint64_t)rank - *start_rank >= (uint32_t)card) {
         *start_rank += card;
         return false;
     }
     const uint64_t *words = container->words;
-    int32_t size;
-    for (int i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; i += 1) {
-        size = roaring_hamming(words[i]);
-        if(rank <= *start_rank + size) {
-            uint64_t w = container->words[i];
-            uint16_t base = i*64;
-            while (w != 0) {
-                uint64_t t = w & (~w + 1);
-                int r = roaring_trailing_zeroes(w);
-                if(*start_rank == rank) {
-                    *element = r+base;
-                    return true;
-                }
-                w ^= t;
-                *start_rank += 1;
-            }
+    uint32_t r = rank - *start_rank;
+    int32_t i = 0;
+    // Independent popcounts over blocks of words pipeline well, and the
+    // per-block branch is taken far less often than a per-word branch.
+    for (; i + 8 <= BITSET_CONTAINER_SIZE_IN_WORDS; i += 8) {
+        uint32_t c = roaring_hamming(words[i]) + roaring_hamming(words[i + 1]) +
+                     roaring_hamming(words[i + 2]) +
+                     roaring_hamming(words[i + 3]) +
+                     roaring_hamming(words[i + 4]) +
+                     roaring_hamming(words[i + 5]) +
+                     roaring_hamming(words[i + 6]) +
+                     roaring_hamming(words[i + 7]);
+        if (r < c) {
+            break;
         }
-        else
-            *start_rank += size;
+        r -= c;
     }
+    for (; i < BITSET_CONTAINER_SIZE_IN_WORDS; i++) {
+        uint32_t c = roaring_hamming(words[i]);
+        if (r < c) {
+            *element = (uint32_t)i * 64 + bitset_select_in_word(words[i], r);
+            *start_rank = rank;
+            return true;
+        }
+        r -= c;
+    }
+    // Only reachable if the stored cardinality is inconsistent.
     assert(false);
-    roaring_unreachable;
+    *start_rank += card;
+    return false;
 }
 
 
 /* Returns the smallest value (assumes not empty) */
+CROARING_ALLOW_UNALIGNED
 uint16_t bitset_container_minimum(const bitset_container_t *container) {
   for (int32_t i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; ++i ) {
-    uint64_t w = container->words[i];
+    uint64_t w = croaring_loadu_u64(container->words + i);
     if (w != 0) {
       int r = roaring_trailing_zeroes(w);
       return r + i * 64;
@@ -22039,9 +24709,10 @@ uint16_t bitset_container_minimum(const bitset_container_t *container) {
 }
 
 /* Returns the largest value (assumes not empty) */
+CROARING_ALLOW_UNALIGNED
 uint16_t bitset_container_maximum(const bitset_container_t *container) {
-  for (int32_t i = BITSET_CONTAINER_SIZE_IN_WORDS - 1; i > 0; --i ) {
-    uint64_t w = container->words[i];
+  for (int32_t i = BITSET_CONTAINER_SIZE_IN_WORDS - 1; i >= 0; --i ) {
+    uint64_t w = croaring_loadu_u64(container->words + i);
     if (w != 0) {
       int r = roaring_leading_zeroes(w);
       return i * 64 + 63  - r;
@@ -22051,6 +24722,7 @@ uint16_t bitset_container_maximum(const bitset_container_t *container) {
 }
 
 /* Returns the number of values equal or smaller than x */
+CROARING_ALLOW_UNALIGNED
 int bitset_container_rank(const bitset_container_t *container, uint16_t x) {
   // credit: aqrit
   int sum = 0;
@@ -22065,6 +24737,7 @@ int bitset_container_rank(const bitset_container_t *container, uint16_t x) {
   return sum;
 }
 
+CROARING_ALLOW_UNALIGNED
 uint32_t bitset_container_rank_many(const bitset_container_t *container, uint64_t start_rank, const uint32_t* begin, const uint32_t* end, uint64_t* ans){
   const uint16_t high = (uint16_t)((*begin) >> 16);
   int i = 0;
@@ -22089,6 +24762,7 @@ uint32_t bitset_container_rank_many(const bitset_container_t *container, uint64_
 
 
 /* Returns the index of x , if not exsist return -1 */
+CROARING_ALLOW_UNALIGNED
 int bitset_container_get_index(const bitset_container_t *container, uint16_t x) {
   if (bitset_container_get(container, x)) {
     // credit: aqrit
@@ -22108,6 +24782,7 @@ int bitset_container_get_index(const bitset_container_t *container, uint16_t x) 
 }
 
 /* Returns the index of the first value equal or larger than x, or -1 */
+CROARING_ALLOW_UNALIGNED
 int bitset_container_index_equalorlarger(const bitset_container_t *container, uint16_t x) {
   uint32_t x32 = x;
   uint32_t k = x32 / 64;
@@ -22117,7 +24792,7 @@ int bitset_container_index_equalorlarger(const bitset_container_t *container, ui
   while(word == 0) {
     k++;
     if(k == BITSET_CONTAINER_SIZE_IN_WORDS) return -1;
-    word = container->words[k];
+    word = croaring_loadu_u64(container->words + k);
   }
   return k * 64 + roaring_trailing_zeroes(word);
 }
@@ -22179,6 +24854,10 @@ extern bool container_iterator_next(const container_t *c, uint8_t typecode,
 extern bool container_iterator_prev(const container_t *c, uint8_t typecode,
                                     roaring_container_iterator_t *it,
                                     uint16_t *value);
+extern bool container_contains(
+    const container_t *c, uint16_t val,
+    uint8_t typecode  // !!! should be second argument?
+);
 
 void container_free(container_t *c, uint8_t type) {
     switch (type) {
@@ -22365,12 +25044,13 @@ container_t *shared_container_extract_copy(shared_container_t *sc,
     assert(sc->typecode != SHARED_CONTAINER_TYPE);
     *typecode = sc->typecode;
     container_t *answer;
-    if (croaring_refcount_dec(&sc->counter)) {
+    if (croaring_refcount_is_unique(&sc->counter)) {
         answer = sc->container;
         sc->container = NULL;  // paranoid
         roaring_free(sc);
     } else {
         answer = container_clone(sc->container, *typecode);
+        shared_container_free(sc);
     }
     assert(*typecode != SHARED_CONTAINER_TYPE);
     return answer;
@@ -22424,6 +25104,7 @@ extern inline container_t *container_andnot(const container_t *c1,
                                             uint8_t type2,
                                             uint8_t *result_type);
 
+CROARING_ALLOW_UNALIGNED
 roaring_container_iterator_t container_init_iterator(const container_t *c,
                                                      uint8_t typecode,
                                                      uint16_t *value) {
@@ -22432,7 +25113,7 @@ roaring_container_iterator_t container_init_iterator(const container_t *c,
             const bitset_container_t *bc = const_CAST_bitset(c);
             uint32_t wordindex = 0;
             uint64_t word;
-            while ((word = bc->words[wordindex]) == 0) {
+            while ((word = croaring_loadu_u64(bc->words + wordindex)) == 0) {
                 wordindex++;
             }
             // word is non-zero
@@ -22463,6 +25144,7 @@ roaring_container_iterator_t container_init_iterator(const container_t *c,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 roaring_container_iterator_t container_init_iterator_last(const container_t *c,
                                                           uint8_t typecode,
                                                           uint16_t *value) {
@@ -22471,7 +25153,7 @@ roaring_container_iterator_t container_init_iterator_last(const container_t *c,
             const bitset_container_t *bc = const_CAST_bitset(c);
             uint32_t wordindex = BITSET_CONTAINER_SIZE_IN_WORDS - 1;
             uint64_t word;
-            while ((word = bc->words[wordindex]) == 0) {
+            while ((word = croaring_loadu_u64(bc->words + wordindex)) == 0) {
                 wordindex--;
             }
             // word is non-zero
@@ -22506,6 +25188,7 @@ roaring_container_iterator_t container_init_iterator_last(const container_t *c,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 bool container_iterator_lower_bound(const container_t *c, uint8_t typecode,
                                     roaring_container_iterator_t *it,
                                     uint16_t *value_out, uint16_t val) {
@@ -22542,6 +25225,7 @@ bool container_iterator_lower_bound(const container_t *c, uint8_t typecode,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 bool container_iterator_read_into_uint32(const container_t *c, uint8_t typecode,
                                          roaring_container_iterator_t *it,
                                          uint32_t high16, uint32_t *buf,
@@ -22570,7 +25254,7 @@ bool container_iterator_read_into_uint32(const container_t *c, uint8_t typecode,
                 while (word == 0 &&
                        wordindex + 1 < BITSET_CONTAINER_SIZE_IN_WORDS) {
                     wordindex++;
-                    word = bc->words[wordindex];
+                    word = croaring_loadu_u64(bc->words + wordindex);
                 }
             } while (word != 0 && *consumed < count);
 
@@ -22585,8 +25269,10 @@ bool container_iterator_read_into_uint32(const container_t *c, uint8_t typecode,
             const array_container_t *ac = const_CAST_array(c);
             uint32_t num_values =
                 minimum_uint32(ac->cardinality - it->index, count);
+            // Hoist so GCC can vectorize the uint16->uint32 widen-or.
+            const uint16_t *src = ac->array + it->index;
             for (uint32_t i = 0; i < num_values; i++) {
-                buf[i] = high16 | ac->array[it->index + i];
+                buf[i] = high16 | src[i];
             }
             *consumed += num_values;
             it->index += num_values;
@@ -22631,6 +25317,7 @@ bool container_iterator_read_into_uint32(const container_t *c, uint8_t typecode,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 bool container_iterator_read_into_uint64(const container_t *c, uint8_t typecode,
                                          roaring_container_iterator_t *it,
                                          uint64_t high48, uint64_t *buf,
@@ -22659,7 +25346,7 @@ bool container_iterator_read_into_uint64(const container_t *c, uint8_t typecode,
                 while (word == 0 &&
                        wordindex + 1 < BITSET_CONTAINER_SIZE_IN_WORDS) {
                     wordindex++;
-                    word = bc->words[wordindex];
+                    word = croaring_loadu_u64(bc->words + wordindex);
                 }
             } while (word != 0 && *consumed < count);
 
@@ -22674,8 +25361,10 @@ bool container_iterator_read_into_uint64(const container_t *c, uint8_t typecode,
             const array_container_t *ac = const_CAST_array(c);
             uint32_t num_values =
                 minimum_uint32(ac->cardinality - it->index, count);
+            // Hoist so GCC can vectorize the uint16->uint64 widen-or.
+            const uint16_t *src = ac->array + it->index;
             for (uint32_t i = 0; i < num_values; i++) {
-                buf[i] = high48 | ac->array[it->index + i];
+                buf[i] = high48 | src[i];
             }
             *consumed += num_values;
             it->index += num_values;
@@ -22720,6 +25409,187 @@ bool container_iterator_read_into_uint64(const container_t *c, uint8_t typecode,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
+bool container_iterator_read_backward_into_uint32(
+    const container_t *c, uint8_t typecode, roaring_container_iterator_t *it,
+    uint32_t high16, uint32_t *buf, uint32_t count, uint32_t *consumed,
+    uint16_t *value_out) {
+    *consumed = 0;
+    if (count == 0) {
+        return false;
+    }
+    switch (typecode) {
+        case BITSET_CONTAINER_TYPE: {
+            const bitset_container_t *bc = const_CAST_bitset(c);
+            uint32_t wordindex = it->index / 64;
+            uint64_t word =
+                bc->words[wordindex] & (UINT64_MAX >> (63 - (it->index % 64)));
+            do {
+                // Read set bits.
+                while (word != 0 && *consumed < count) {
+                    uint32_t bit = 63 - roaring_leading_zeroes(word);
+                    *buf = high16 | (wordindex * 64 + bit);
+                    word &= ~(UINT64_C(1) << bit);
+                    buf++;
+                    (*consumed)++;
+                }
+                // Skip unset bits.
+                while (word == 0 && wordindex > 0) {
+                    wordindex--;
+                    word = croaring_loadu_u64(bc->words + wordindex);
+                }
+            } while (word != 0 && *consumed < count);
+
+            if (word != 0) {
+                it->index =
+                    wordindex * 64 + (63 - roaring_leading_zeroes(word));
+                *value_out = it->index;
+                return true;
+            }
+            return false;
+        }
+        case ARRAY_CONTAINER_TYPE: {
+            const array_container_t *ac = const_CAST_array(c);
+            uint32_t num_values =
+                minimum_uint32((uint32_t)(it->index + 1), count);
+            // Walk backwards so GCC can vectorize the uint16->uint32 widen-or.
+            const uint16_t *src = ac->array + it->index + 1;
+            for (uint32_t i = 0; i < num_values; i++) {
+                buf[i] = high16 | *--src;
+            }
+            *consumed += num_values;
+            it->index -= num_values;
+            if (it->index >= 0) {
+                *value_out = ac->array[it->index];
+                return true;
+            }
+            return false;
+        }
+        case RUN_CONTAINER_TYPE: {
+            const run_container_t *rc = const_CAST_run(c);
+            do {
+                uint32_t run_start = rc->runs[it->index].value;
+                uint32_t num_values = minimum_uint32(*value_out - run_start + 1,
+                                                     count - *consumed);
+                for (uint32_t i = 0; i < num_values; i++) {
+                    buf[i] = high16 | (*value_out - i);
+                }
+                *value_out -= num_values;
+                buf += num_values;
+                *consumed += num_values;
+
+                // We check for `value == UINT16_MAX` because
+                // `*value_out -= num_values` can underflow when
+                // `value == 0` (run_start == 0). In this case `value`
+                // will underflow to UINT16_MAX.
+                if (*value_out < run_start || *value_out == UINT16_MAX) {
+                    it->index--;
+                    if (it->index >= 0) {
+                        *value_out = rc->runs[it->index].value +
+                                     rc->runs[it->index].length;
+                    } else {
+                        return false;
+                    }
+                }
+            } while (*consumed < count);
+            return true;
+        }
+        default:
+            assert(false);
+            roaring_unreachable;
+            return 0;
+    }
+}
+
+CROARING_ALLOW_UNALIGNED
+bool container_iterator_read_backward_into_uint64(
+    const container_t *c, uint8_t typecode, roaring_container_iterator_t *it,
+    uint64_t high48, uint64_t *buf, uint32_t count, uint32_t *consumed,
+    uint16_t *value_out) {
+    *consumed = 0;
+    if (count == 0) {
+        return false;
+    }
+    switch (typecode) {
+        case BITSET_CONTAINER_TYPE: {
+            const bitset_container_t *bc = const_CAST_bitset(c);
+            uint32_t wordindex = it->index / 64;
+            uint64_t word =
+                bc->words[wordindex] & (UINT64_MAX >> (63 - (it->index % 64)));
+            do {
+                // Read set bits.
+                while (word != 0 && *consumed < count) {
+                    uint32_t bit = 63 - roaring_leading_zeroes(word);
+                    *buf = high48 | (wordindex * 64 + bit);
+                    word &= ~(UINT64_C(1) << bit);
+                    buf++;
+                    (*consumed)++;
+                }
+                // Skip unset bits.
+                while (word == 0 && wordindex > 0) {
+                    wordindex--;
+                    word = croaring_loadu_u64(bc->words + wordindex);
+                }
+            } while (word != 0 && *consumed < count);
+
+            if (word != 0) {
+                it->index =
+                    wordindex * 64 + (63 - roaring_leading_zeroes(word));
+                *value_out = it->index;
+                return true;
+            }
+            return false;
+        }
+        case ARRAY_CONTAINER_TYPE: {
+            const array_container_t *ac = const_CAST_array(c);
+            uint32_t num_values =
+                minimum_uint32((uint32_t)(it->index + 1), count);
+            // Walk backwards so GCC can vectorize the uint16->uint64 widen-or.
+            const uint16_t *src = ac->array + it->index + 1;
+            for (uint32_t i = 0; i < num_values; i++) {
+                buf[i] = high48 | *--src;
+            }
+            *consumed += num_values;
+            it->index -= num_values;
+            if (it->index >= 0) {
+                *value_out = ac->array[it->index];
+                return true;
+            }
+            return false;
+        }
+        case RUN_CONTAINER_TYPE: {
+            const run_container_t *rc = const_CAST_run(c);
+            do {
+                uint32_t run_start = rc->runs[it->index].value;
+                uint32_t num_values = minimum_uint32(*value_out - run_start + 1,
+                                                     count - *consumed);
+                for (uint32_t i = 0; i < num_values; i++) {
+                    buf[i] = high48 | (*value_out - i);
+                }
+                *value_out -= num_values;
+                buf += num_values;
+                *consumed += num_values;
+
+                if (*value_out < run_start || *value_out == UINT16_MAX) {
+                    it->index--;
+                    if (it->index >= 0) {
+                        *value_out = rc->runs[it->index].value +
+                                     rc->runs[it->index].length;
+                    } else {
+                        return false;
+                    }
+                }
+            } while (*consumed < count);
+            return true;
+        }
+        default:
+            assert(false);
+            roaring_unreachable;
+            return 0;
+    }
+}
+
+CROARING_ALLOW_UNALIGNED
 bool container_iterator_skip(const container_t *c, uint8_t typecode,
                              roaring_container_iterator_t *it,
                              uint32_t skip_count, uint32_t *consumed_count,
@@ -22816,6 +25686,7 @@ bool container_iterator_skip(const container_t *c, uint8_t typecode,
     return has_value;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool container_iterator_skip_backward(const container_t *c, uint8_t typecode,
                                       roaring_container_iterator_t *it,
                                       uint32_t skip_count,
@@ -22919,6 +25790,175 @@ bool container_iterator_skip_backward(const container_t *c, uint8_t typecode,
     return has_value;
 }
 
+CROARING_ALLOW_UNALIGNED
+uint16_t container_iterator_find_run_end(const container_t *c, uint8_t typecode,
+                                         roaring_container_iterator_t *it,
+                                         uint16_t *value, bool *has_more) {
+    switch (typecode) {
+        case RUN_CONTAINER_TYPE: {
+            const run_container_t *rc = const_CAST_run(c);
+            uint16_t run_end =
+                rc->runs[it->index].value + rc->runs[it->index].length;
+            it->index++;
+            if (it->index < rc->n_runs) {
+                *has_more = true;
+                *value = rc->runs[it->index].value;
+            } else {
+                *has_more = false;
+            }
+            return run_end;
+        }
+        case ARRAY_CONTAINER_TYPE: {
+            const array_container_t *ac = const_CAST_array(c);
+            uint16_t v = *value;
+            while (it->index + 1 < ac->cardinality &&
+                   croaring_loadu_u16(ac->array + it->index + 1) ==
+                       (uint16_t)(v + 1)) {
+                it->index++;
+                v++;
+            }
+            it->index++;
+            if (it->index < ac->cardinality) {
+                *has_more = true;
+                *value = ac->array[it->index];
+            } else {
+                *has_more = false;
+            }
+            return v;
+        }
+        case BITSET_CONTAINER_TYPE: {
+            const bitset_container_t *bc = const_CAST_bitset(c);
+            uint32_t pos = (uint32_t)*value + 1;
+            uint16_t run_end;
+            if (pos >= (1 << 16)) {
+                *has_more = false;
+                return UINT16_MAX;
+            }
+            uint32_t wordindex = pos / 64;
+            uint64_t word = ~bc->words[wordindex] & (UINT64_MAX << (pos % 64));
+            while (word == 0 &&
+                   wordindex + 1 < BITSET_CONTAINER_SIZE_IN_WORDS) {
+                wordindex++;
+                word = ~croaring_loadu_u64(bc->words + wordindex);
+            }
+            if (word != 0) {
+                run_end = (uint16_t)(wordindex * 64 +
+                                     roaring_trailing_zeroes(word) - 1);
+            } else {
+                run_end = UINT16_MAX;
+            }
+            uint32_t next_pos = (uint32_t)run_end + 1;
+            if (next_pos >= (1 << 16)) {
+                *has_more = false;
+            } else {
+                wordindex = next_pos / 64;
+                word = bc->words[wordindex] & (UINT64_MAX << (next_pos % 64));
+                while (word == 0 &&
+                       wordindex + 1 < BITSET_CONTAINER_SIZE_IN_WORDS) {
+                    wordindex++;
+                    word = croaring_loadu_u64(bc->words + wordindex);
+                }
+                if (word != 0) {
+                    *has_more = true;
+                    it->index = wordindex * 64 + roaring_trailing_zeroes(word);
+                    *value = (uint16_t)it->index;
+                } else {
+                    *has_more = false;
+                }
+            }
+            return run_end;
+        }
+        default:
+            assert(false);
+            roaring_unreachable;
+            return 0;
+    }
+}
+
+CROARING_ALLOW_UNALIGNED
+uint16_t container_iterator_find_run_start(const container_t *c,
+                                           uint8_t typecode,
+                                           roaring_container_iterator_t *it,
+                                           uint16_t *value, bool *has_more) {
+    switch (typecode) {
+        case RUN_CONTAINER_TYPE: {
+            const run_container_t *rc = const_CAST_run(c);
+            uint16_t run_start = rc->runs[it->index].value;
+            it->index--;
+            if (it->index >= 0) {
+                *has_more = true;
+                *value = rc->runs[it->index].value + rc->runs[it->index].length;
+            } else {
+                *has_more = false;
+            }
+            return run_start;
+        }
+        case ARRAY_CONTAINER_TYPE: {
+            const array_container_t *ac = const_CAST_array(c);
+            uint16_t v = *value;
+            while (it->index > 0 &&
+                   croaring_loadu_u16(ac->array + it->index - 1) ==
+                       (uint16_t)(v - 1)) {
+                it->index--;
+                v--;
+            }
+            it->index--;
+            if (it->index >= 0) {
+                *has_more = true;
+                *value = ac->array[it->index];
+            } else {
+                *has_more = false;
+            }
+            return v;
+        }
+        case BITSET_CONTAINER_TYPE: {
+            const bitset_container_t *bc = const_CAST_bitset(c);
+            if (*value == 0) {
+                *has_more = false;
+                return 0;
+            }
+            uint32_t pos = (uint32_t)*value - 1;
+            int32_t wordindex = (int32_t)(pos / 64);
+            uint64_t word =
+                ~bc->words[wordindex] & (UINT64_MAX >> (63 - (pos % 64)));
+            while (word == 0 && --wordindex >= 0) {
+                word = ~croaring_loadu_u64(bc->words + wordindex);
+            }
+            uint16_t run_start;
+            if (word != 0) {
+                run_start = (uint16_t)(wordindex * 64 +
+                                       (63 - roaring_leading_zeroes(word)) + 1);
+            } else {
+                run_start = 0;
+            }
+            if (run_start == 0) {
+                *has_more = false;
+            } else {
+                int32_t prev_pos = (int32_t)run_start - 1;
+                wordindex = prev_pos / 64;
+                word = bc->words[wordindex] &
+                       (UINT64_MAX >> (63 - (prev_pos % 64)));
+                while (word == 0 && --wordindex >= 0) {
+                    word = croaring_loadu_u64(bc->words + wordindex);
+                }
+                if (word != 0) {
+                    *has_more = true;
+                    it->index =
+                        wordindex * 64 + (63 - roaring_leading_zeroes(word));
+                    *value = (uint16_t)it->index;
+                } else {
+                    *has_more = false;
+                }
+            }
+            return run_start;
+        }
+        default:
+            assert(false);
+            roaring_unreachable;
+            return 0;
+    }
+}
+
 #ifdef __cplusplus
 }
 }
@@ -22946,6 +25986,7 @@ namespace internal {
 
 // file contains grubby stuff that must know impl. details of all container
 // types.
+CROARING_ALLOW_UNALIGNED
 bitset_container_t *bitset_container_from_array(const array_container_t *ac) {
     bitset_container_t *ans = bitset_container_create();
     int limit = array_container_cardinality(ac);
@@ -22953,6 +25994,7 @@ bitset_container_t *bitset_container_from_array(const array_container_t *ac) {
     return ans;
 }
 
+CROARING_ALLOW_UNALIGNED
 bitset_container_t *bitset_container_from_run(const run_container_t *arr) {
     int card = run_container_cardinality(arr);
     bitset_container_t *answer = bitset_container_create();
@@ -22964,6 +26006,7 @@ bitset_container_t *bitset_container_from_run(const run_container_t *arr) {
     return answer;
 }
 
+CROARING_ALLOW_UNALIGNED
 array_container_t *array_container_from_run(const run_container_t *arr) {
     array_container_t *answer =
         array_container_create_given_capacity(run_container_cardinality(arr));
@@ -22982,9 +26025,19 @@ array_container_t *array_container_from_run(const run_container_t *arr) {
 array_container_t *array_container_from_bitset(const bitset_container_t *bits) {
     array_container_t *result =
         array_container_create_given_capacity(bits->cardinality);
+    if (result == NULL) {
+        return NULL;
+    }
     result->cardinality = bits->cardinality;
 #if CROARING_IS_X64
 #if CROARING_COMPILER_SUPPORTS_AVX512
+    // Every caller first checks that the cardinality fits an array container
+    // (<= DEFAULT_MAX_SIZE), so the input here is sparse: under 6.25% density.
+    // The vector decoder is still faster than the scalar loop at every
+    // cardinality, from 16 values up, whether the values are spread out,
+    // clustered or in runs: see microbenchmarks/bitset_to_array_bench.cpp.
+    // Do not gate it on the cardinality without measuring there: a gate at
+    // 1024 values made this conversion up to 2.3x slower below the gate.
     if (croaring_hardware_support() & ROARING_SUPPORTS_AVX512) {
         bitset_extract_setbits_avx512_uint16(
             bits->words, BITSET_CONTAINER_SIZE_IN_WORDS, result->array,
@@ -23153,10 +26206,19 @@ container_t *convert_run_optimize(container_t *c, uint8_t typecode_original,
     } else if (typecode_original == ARRAY_CONTAINER_TYPE) {
         // it might need to be converted to a run container.
         array_container_t *c_qua_array = CAST_array(c);
-        int32_t n_runs = array_container_number_of_runs(c_qua_array);
+        int32_t card = array_container_cardinality(c_qua_array);
+        // A run container (2 + 4 * n_runs bytes, with n_runs >= 1) cannot be
+        // smaller than the array (2 * card bytes) if card <= 3, which is
+        // common, or if there are more than card / 2 runs: then the exact
+        // count is not needed (sparse arrays have many runs).
+        if (card <= 3) {
+            *typecode_after = ARRAY_CONTAINER_TYPE;
+            return c;
+        }
+        int32_t n_runs =
+            array_container_number_of_runs_up_to(c_qua_array, card / 2);
         int32_t size_as_run_container =
             run_container_serialized_size_in_bytes(n_runs);
-        int32_t card = array_container_cardinality(c_qua_array);
         int32_t size_as_array_container =
             array_container_serialized_size_in_bytes(card);
 
@@ -23189,11 +26251,15 @@ container_t *convert_run_optimize(container_t *c, uint8_t typecode_original,
                BITSET_CONTAINER_TYPE) {  // run conversions on bitset
         // does bitset need conversion to run?
         bitset_container_t *c_qua_bitset = CAST_bitset(c);
-        int32_t n_runs = bitset_container_number_of_runs(c_qua_bitset);
-        int32_t size_as_run_container =
-            run_container_serialized_size_in_bytes(n_runs);
         int32_t size_as_bitset_container =
             bitset_container_serialized_size_in_bytes();
+        // With more than size_as_bitset_container / sizeof(rle16_t) runs, a
+        // run container cannot be smaller, so the exact count is not needed
+        // (dense bitsets that stay bitsets have many runs).
+        int32_t n_runs = bitset_container_number_of_runs_up_to(
+            c_qua_bitset, size_as_bitset_container / (int32_t)sizeof(rle16_t));
+        int32_t size_as_run_container =
+            run_container_serialized_size_in_bytes(n_runs);
 
         if (size_as_bitset_container <= size_as_run_container) {
             // no conversion needed.
@@ -23296,6 +26362,7 @@ namespace internal {
 
 /* Compute the intersection of src_1 and src_2 and write the result to
  * dst.  */
+CROARING_ALLOW_UNALIGNED
 void array_bitset_container_intersection(const array_container_t *src_1,
                                          const bitset_container_t *src_2,
                                          array_container_t *dst) {
@@ -23304,11 +26371,14 @@ void array_bitset_container_intersection(const array_container_t *src_1,
     }
     int32_t newcard = 0;  // dst could be src_1
     const int32_t origcard = src_1->cardinality;
+    const uint16_t *array = src_1->array;
+    const uint64_t *words = src_2->words;
+    uint16_t *out = dst->array;
     for (int i = 0; i < origcard; ++i) {
-        uint16_t key = src_1->array[i];
+        uint16_t key = array[i];
         // this branchless approach is much faster...
-        dst->array[newcard] = key;
-        newcard += bitset_container_contains(src_2, key);
+        out[newcard] = key;
+        newcard += (words[key >> 6] >> (key & 63)) & 1;
         /**
          * we could do it this way instead...
          * if (bitset_container_contains(src_2, key)) {
@@ -23350,6 +26420,7 @@ bool array_bitset_container_intersect(const array_container_t *src_1,
 /* Compute the intersection of src_1 and src_2 and write the result to
  * dst. It is allowed for dst to be equal to src_1. We assume that dst is a
  * valid container. */
+CROARING_ALLOW_UNALIGNED
 void array_run_container_intersection(const array_container_t *src_1,
                                       const run_container_t *src_2,
                                       array_container_t *dst) {
@@ -23394,6 +26465,7 @@ void array_run_container_intersection(const array_container_t *src_1,
  * *dst. If the result is true then the result is a bitset_container_t
  * otherwise is a array_container_t. If *dst ==  src_2, an in-place processing
  * is attempted.*/
+CROARING_ALLOW_UNALIGNED
 bool run_bitset_container_intersection(const run_container_t *src_1,
                                        const bitset_container_t *src_2,
                                        container_t **dst) {
@@ -23413,16 +26485,21 @@ bool run_bitset_container_intersection(const run_container_t *src_1,
         if (*dst == NULL) {
             return false;
         }
-        for (int32_t rlepos = 0; rlepos < src_1->n_runs; ++rlepos) {
-            rle16_t rle = src_1->runs[rlepos];
+        const rle16_t *runs = src_1->runs;
+        const int32_t n_runs = src_1->n_runs;
+        const uint64_t *words = src_2->words;
+        uint16_t *out = answer->array;
+        int32_t newcard = 0;
+        for (int32_t rlepos = 0; rlepos < n_runs; ++rlepos) {
+            rle16_t rle = runs[rlepos];
             uint32_t endofrun = (uint32_t)rle.value + rle.length;
             for (uint32_t runValue = rle.value; runValue <= endofrun;
                  ++runValue) {
-                answer->array[answer->cardinality] = (uint16_t)runValue;
-                answer->cardinality +=
-                    bitset_container_contains(src_2, runValue);
+                out[newcard] = (uint16_t)runValue;
+                newcard += (words[runValue >> 6] >> (runValue & 63)) & 1;
             }
         }
+        answer->cardinality = newcard;
         return false;
     }
     if (*dst == src_2) {  // we attempt in-place
@@ -23578,6 +26655,28 @@ bool run_bitset_container_intersect(const run_container_t *src_1,
 }
 
 /*
+ * Write the "card" common values of two bitset containers to "out", which
+ * must hold exactly "card" values.
+ */
+static inline void extract_intersection_to_array(
+    const bitset_container_t *src_1, const bitset_container_t *src_2,
+    uint16_t *out, int32_t card) {
+    // An empty result has no array to write to: "out" may be NULL.
+    if (card == 0) return;
+#if CROARING_IS_X64 && CROARING_COMPILER_SUPPORTS_AVX512
+    if (croaring_hardware_support() & ROARING_SUPPORTS_AVX512) {
+        bitset_extract_intersection_setbits_avx512_uint16(
+            src_1->words, src_2->words, BITSET_CONTAINER_SIZE_IN_WORDS, out,
+            (size_t)card, 0);
+        return;
+    }
+#endif
+    bitset_extract_intersection_setbits_uint16_with_card(
+        src_1->words, src_2->words, BITSET_CONTAINER_SIZE_IN_WORDS, out,
+        (size_t)card, 0);
+}
+
+/*
  * Compute the intersection between src_1 and src_2 and write the result
  * to *dst. If the return function is true, the result is a bitset_container_t
  * otherwise is a array_container_t.
@@ -23597,9 +26696,8 @@ bool bitset_bitset_container_intersection(const bitset_container_t *src_1,
     *dst = array_container_create_given_capacity(newCardinality);
     if (*dst != NULL) {
         CAST_array(*dst)->cardinality = newCardinality;
-        bitset_extract_intersection_setbits_uint16(
-            src_1->words, src_2->words, BITSET_CONTAINER_SIZE_IN_WORDS,
-            CAST_array(*dst)->array, 0);
+        extract_intersection_to_array(src_1, src_2, CAST_array(*dst)->array,
+                                      newCardinality);
     }
     return false;  // not a bitset
 }
@@ -23617,9 +26715,8 @@ bool bitset_bitset_container_intersection_inplace(
     *dst = array_container_create_given_capacity(newCardinality);
     if (*dst != NULL) {
         CAST_array(*dst)->cardinality = newCardinality;
-        bitset_extract_intersection_setbits_uint16(
-            src_1->words, src_2->words, BITSET_CONTAINER_SIZE_IN_WORDS,
-            CAST_array(*dst)->array, 0);
+        extract_intersection_to_array(src_1, src_2, CAST_array(*dst)->array,
+                                      newCardinality);
     }
     return false;  // not a bitset
 }
@@ -23668,6 +26765,7 @@ void array_bitset_container_lazy_union(const array_container_t *src_1,
     dst->cardinality = BITSET_UNKNOWN_CARDINALITY;
 }
 
+CROARING_ALLOW_UNALIGNED
 void run_bitset_container_union(const run_container_t *src_1,
                                 const bitset_container_t *src_2,
                                 bitset_container_t *dst) {
@@ -23693,6 +26791,7 @@ void run_bitset_container_lazy_union(const run_container_t *src_1,
 }
 
 // why do we leave the result as a run container??
+CROARING_ALLOW_UNALIGNED
 void array_run_container_union(const array_container_t *src_1,
                                const run_container_t *src_2,
                                run_container_t *dst) {
@@ -23737,6 +26836,7 @@ void array_run_container_union(const array_container_t *src_1,
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 void array_run_container_inplace_union(const array_container_t *src_1,
                                        run_container_t *src_2) {
     if (run_container_is_full(src_2)) {
@@ -23836,15 +26936,17 @@ bool array_array_container_inplace_union(array_container_t *src_1,
             }
             return false;  // not a bitset
         } else {
-            memmove(src_1->array + src_2->cardinality, src_1->array,
-                    src_1->cardinality * sizeof(uint16_t));
-            // In theory, we could use fast_union_uint16, but it is unsafe. It
-            // fails with Intel compilers in particular.
+            // fast_union_uint16 cannot work in place: its vectorized stores
+            // could overwrite values not yet read.
             // https://github.com/RoaringBitmap/CRoaring/pull/452
             // See report https://github.com/RoaringBitmap/CRoaring/issues/476
-            src_1->cardinality = (int32_t)union_uint16(
-                src_1->array + src_2->cardinality, src_1->cardinality,
-                src_2->array, src_2->cardinality, src_1->array);
+            // So we copy src_1 aside first, which costs about as much as
+            // moving it to the end of its array for the scalar union.
+            CROARING_INDETERMINATE uint16_t buffer[DEFAULT_MAX_SIZE];
+            memcpy(buffer, src_1->array, src_1->cardinality * sizeof(uint16_t));
+            src_1->cardinality = (int32_t)fast_union_uint16(
+                buffer, src_1->cardinality, src_2->array, src_2->cardinality,
+                src_1->array);
             return false;  // not a bitset
         }
     }
@@ -24221,7 +27323,7 @@ bool bitset_container_is_subset_run(const bitset_container_t* container1,
         // terminated iterating on the run containers, check that rest of bitset
         // is empty
         for (; i_bitset < BITSET_CONTAINER_SIZE_IN_WORDS; i_bitset++) {
-            if (container1->words[i_bitset] != 0) {
+            if (croaring_loadu_u64(container1->words + i_bitset) != 0) {
                 return false;
             }
         }
@@ -24327,6 +27429,7 @@ int run_container_negation_inplace(run_container_t *src, container_t **dst) {
  * to *dst. Returns true if the result is a bitset container
  * and false for an array container.  *dst is not preallocated.
  */
+CROARING_ALLOW_UNALIGNED
 bool array_container_negation_range(const array_container_t *src,
                                     const int range_start, const int range_end,
                                     container_t **dst) {
@@ -24405,6 +27508,72 @@ bool array_container_negation_range_inplace(array_container_t *src,
     return ans;
 }
 
+// Appends the run [start, end] (inclusive) after the n runs, merging it with
+// the last one when they touch. Returns the new number of runs.
+static inline int32_t append_run(rle16_t *runs, int32_t n, uint32_t start,
+                                 uint32_t end) {
+    if (n > 0 &&
+        (uint32_t)runs[n - 1].value + runs[n - 1].length + 1 == start) {
+        runs[n - 1].length = (uint16_t)(end - runs[n - 1].value);
+        return n;
+    }
+    runs[n].value = (uint16_t)start;
+    runs[n].length = (uint16_t)(end - start);
+    return n + 1;
+}
+
+CROARING_ALLOW_UNALIGNED
+int array_container_negation_range_to_any(const array_container_t *src,
+                                          const int range_start,
+                                          const int range_end,
+                                          container_t **dst) {
+    // The result has more than DEFAULT_MAX_SIZE values, so it would be a
+    // bitset, but it has at most cardinality + 1 runs: when these runs take
+    // less room than a bitset, we build them directly. In the range, the
+    // runs are the gaps between the values; outside, the values themselves.
+    if (range_end - range_start - src->cardinality > DEFAULT_MAX_SIZE &&
+        run_container_serialized_size_in_bytes(src->cardinality + 1) <
+            BITSET_CONTAINER_SIZE_IN_WORDS * (int32_t)sizeof(uint64_t)) {
+        run_container_t *ans =
+            run_container_create_given_capacity(src->cardinality + 1);
+        if (ans == NULL) {
+            *dst = NULL;
+            return RUN_CONTAINER_TYPE;
+        }
+        const uint16_t *array = src->array;
+        const int32_t card = src->cardinality;
+        rle16_t *runs = ans->runs;
+        int32_t n = 0, k = 0;
+        for (; k < card && array[k] < range_start; k++) {
+            n = append_run(runs, n, array[k], array[k]);
+        }
+        uint32_t next = (uint32_t)range_start;  // first value not yet decided
+        for (; k < card && array[k] < range_end; k++) {
+            if (array[k] > next) n = append_run(runs, n, next, array[k] - 1u);
+            next = array[k] + 1u;
+        }
+        if (next < (uint32_t)range_end) {
+            n = append_run(runs, n, next, (uint32_t)range_end - 1);
+        }
+        for (; k < card; k++) {
+            n = append_run(runs, n, array[k], array[k]);
+        }
+        ans->n_runs = n;
+        *dst = ans;
+        return RUN_CONTAINER_TYPE;
+    }
+    if (range_start == 0 && range_end == (1 << 16)) {
+        // The negation of a whole array is always a bitset, built in one pass.
+        bitset_container_t *ans = bitset_container_create();
+        if (ans != NULL) array_container_negation(src, ans);
+        *dst = ans;
+        return BITSET_CONTAINER_TYPE;
+    }
+    return array_container_negation_range(src, range_start, range_end, dst)
+               ? BITSET_CONTAINER_TYPE
+               : ARRAY_CONTAINER_TYPE;
+}
+
 /* Negation across a range of the container
  * Compute the  negation of src  and write the result
  * to *dst.  A true return value indicates a bitset result,
@@ -24465,6 +27634,7 @@ bool bitset_container_negation_range_inplace(bitset_container_t *src,
  *  We assume that dst is not pre-allocated. In
  * case of failure, *dst will be NULL.
  */
+CROARING_ALLOW_UNALIGNED
 int run_container_negation_range(const run_container_t *src,
                                  const int range_start, const int range_end,
                                  container_t **dst) {
@@ -24643,6 +27813,7 @@ void array_bitset_container_lazy_xor(const array_container_t *src_1,
  * result true) or an array container.
  */
 
+CROARING_ALLOW_UNALIGNED
 bool run_bitset_container_xor(const run_container_t *src_1,
                               const bitset_container_t *src_2,
                               container_t **dst) {
@@ -24727,6 +27898,7 @@ int array_run_container_xor(const array_container_t *src_1,
  * smaller.
  */
 
+CROARING_ALLOW_UNALIGNED
 void array_run_container_lazy_xor(const array_container_t *src_1,
                                   const run_container_t *src_2,
                                   run_container_t *dst) {
@@ -24988,6 +28160,7 @@ namespace internal {
 
 /* Compute the andnot of src_1 and src_2 and write the result to
  * dst, a valid array container that could be the same as dst.*/
+CROARING_ALLOW_UNALIGNED
 void array_bitset_container_andnot(const array_container_t *src_1,
                                    const bitset_container_t *src_2,
                                    array_container_t *dst) {
@@ -24997,10 +28170,13 @@ void array_bitset_container_andnot(const array_container_t *src_1,
     }
     int32_t newcard = 0;
     const int32_t origcard = src_1->cardinality;
+    const uint16_t *array = src_1->array;
+    const uint64_t *words = src_2->words;
+    uint16_t *out = dst->array;
     for (int i = 0; i < origcard; ++i) {
-        uint16_t key = src_1->array[i];
-        dst->array[newcard] = key;
-        newcard += 1 - bitset_container_contains(src_2, key);
+        uint16_t key = array[i];
+        out[newcard] = key;
+        newcard += 1 - ((words[key >> 6] >> (key & 63)) & 1);
     }
     dst->cardinality = newcard;
 }
@@ -25139,6 +28315,7 @@ bool run_bitset_container_iandnot(run_container_t *src_1,
  * result true) or an array container.
  */
 
+CROARING_ALLOW_UNALIGNED
 bool bitset_run_container_andnot(const bitset_container_t *src_1,
                                  const run_container_t *src_2,
                                  container_t **dst) {
@@ -25169,6 +28346,7 @@ bool bitset_run_container_andnot(const bitset_container_t *src_1,
  * cases, the caller is responsible for deallocating dst.
  * Returns true iff dst is a bitset  */
 
+CROARING_ALLOW_UNALIGNED
 bool bitset_run_container_iandnot(bitset_container_t *src_1,
                                   const run_container_t *src_2,
                                   container_t **dst) {
@@ -25197,6 +28375,7 @@ bool bitset_run_container_iandnot(bitset_container_t *src_1,
  * to avoid advanceUntil?
  */
 
+CROARING_ALLOW_UNALIGNED
 static int run_array_array_subtract(const run_container_t *rc,
                                     const array_container_t *a_in,
                                     array_container_t *a_out) {
@@ -25241,6 +28420,7 @@ static int run_array_array_subtract(const run_container_t *rc,
  * can become any type of container.
  */
 
+CROARING_ALLOW_UNALIGNED
 int run_array_container_andnot(const run_container_t *src_1,
                                const array_container_t *src_2,
                                container_t **dst) {
@@ -25345,6 +28525,7 @@ int run_array_container_iandnot(run_container_t *src_1,
 
 /* dst must be a valid array container, allowed to be src_1 */
 
+CROARING_ALLOW_UNALIGNED
 void array_run_container_andnot(const array_container_t *src_1,
                                 const run_container_t *src_2,
                                 array_container_t *dst) {
@@ -25523,7 +28704,6 @@ extern inline bool run_container_nonzero_cardinality(const run_container_t *rc);
 extern inline int32_t run_container_serialized_size_in_bytes(int32_t num_runs);
 extern inline run_container_t *run_container_create_range(uint32_t start,
                                                           uint32_t stop);
-extern inline int run_container_cardinality(const run_container_t *run);
 
 bool run_container_add(run_container_t *run, uint16_t pos) {
     int32_t index = interleavedBinarySearch(run->runs, run->n_runs, pos);
@@ -25595,14 +28775,15 @@ run_container_t *run_container_create_given_capacity(int32_t size) {
 }
 
 int run_container_shrink_to_fit(run_container_t *src) {
-    if (src->n_runs == src->capacity) return 0;  // nothing to do
-    int savings = src->capacity - src->n_runs;
-    src->capacity = src->n_runs;
-    rle16_t *oldruns = src->runs;
-    src->runs =
-        (rle16_t *)roaring_realloc(oldruns, src->capacity * sizeof(rle16_t));
-    if (src->runs == NULL) roaring_free(oldruns);  // should never happen?
-    return savings;
+    int32_t n_runs = src->n_runs;
+    int32_t capacity = src->capacity;
+    if (n_runs == capacity) return 0;  // nothing to do
+    bool shrunk;
+    src->runs = (rle16_t *)croaring_realloc_shrink(
+        src->runs, n_runs * sizeof(rle16_t), &shrunk);
+    if (!shrunk) return 0;
+    src->capacity = n_runs;
+    return (capacity - n_runs) * (int)sizeof(rle16_t);
 }
 /* Create a new run container. Return NULL in case of failure. */
 run_container_t *run_container_create(void) {
@@ -25706,6 +28887,7 @@ void run_container_grow(run_container_t *run, int32_t min, bool copy) {
 }
 
 /* copy one container into another */
+CROARING_ALLOW_UNALIGNED
 void run_container_copy(const run_container_t *src, run_container_t *dst) {
     const int32_t n_runs = src->n_runs;
     if (src->n_runs > dst->capacity) {
@@ -25717,6 +28899,7 @@ void run_container_copy(const run_container_t *src, run_container_t *dst) {
 
 /* Compute the union of `src_1' and `src_2' and write the result to `dst'
  * It is assumed that `dst' is distinct from both `src_1' and `src_2'. */
+CROARING_ALLOW_UNALIGNED
 void run_container_union(const run_container_t *src_1,
                          const run_container_t *src_2, run_container_t *dst) {
     // TODO: this could be a lot more efficient
@@ -25773,6 +28956,7 @@ void run_container_union(const run_container_t *src_1,
 
 /* Compute the union of `src_1' and `src_2' and write the result to `src_1'
  */
+CROARING_ALLOW_UNALIGNED
 void run_container_union_inplace(run_container_t *src_1,
                                  const run_container_t *src_2) {
     // TODO: this could be a lot more efficient
@@ -25834,6 +29018,7 @@ void run_container_union_inplace(run_container_t *src_1,
 /* Compute the symmetric difference of `src_1' and `src_2' and write the result
  * to `dst'
  * It is assumed that `dst' is distinct from both `src_1' and `src_2'. */
+CROARING_ALLOW_UNALIGNED
 void run_container_xor(const run_container_t *src_1,
                        const run_container_t *src_2, run_container_t *dst) {
     // don't bother to convert xor with full range into negation
@@ -25843,36 +29028,39 @@ void run_container_xor(const run_container_t *src_1,
     if (dst->capacity < neededcapacity)
         run_container_grow(dst, neededcapacity, false);
 
+    rle16_t *out = dst->runs;
+    int32_t n_out = 0;
     int32_t pos1 = 0;
     int32_t pos2 = 0;
-    dst->n_runs = 0;
 
     while ((pos1 < src_1->n_runs) && (pos2 < src_2->n_runs)) {
         if (src_1->runs[pos1].value <= src_2->runs[pos2].value) {
-            run_container_smart_append_exclusive(dst, src_1->runs[pos1].value,
-                                                 src_1->runs[pos1].length);
+            n_out = run_append_exclusive(out, n_out, src_1->runs[pos1].value,
+                                         src_1->runs[pos1].length);
             pos1++;
         } else {
-            run_container_smart_append_exclusive(dst, src_2->runs[pos2].value,
-                                                 src_2->runs[pos2].length);
+            n_out = run_append_exclusive(out, n_out, src_2->runs[pos2].value,
+                                         src_2->runs[pos2].length);
             pos2++;
         }
     }
     while (pos1 < src_1->n_runs) {
-        run_container_smart_append_exclusive(dst, src_1->runs[pos1].value,
-                                             src_1->runs[pos1].length);
+        n_out = run_append_exclusive(out, n_out, src_1->runs[pos1].value,
+                                     src_1->runs[pos1].length);
         pos1++;
     }
 
     while (pos2 < src_2->n_runs) {
-        run_container_smart_append_exclusive(dst, src_2->runs[pos2].value,
-                                             src_2->runs[pos2].length);
+        n_out = run_append_exclusive(out, n_out, src_2->runs[pos2].value,
+                                     src_2->runs[pos2].length);
         pos2++;
     }
+    dst->n_runs = n_out;
 }
 
 /* Compute the intersection of src_1 and src_2 and write the result to
  * dst. It is assumed that dst is distinct from both src_1 and src_2. */
+CROARING_ALLOW_UNALIGNED
 void run_container_intersection(const run_container_t *src_1,
                                 const run_container_t *src_2,
                                 run_container_t *dst) {
@@ -25952,6 +29140,7 @@ void run_container_intersection(const run_container_t *src_1,
 }
 
 /* Compute the size of the intersection of src_1 and src_2 . */
+CROARING_ALLOW_UNALIGNED
 int run_container_intersection_cardinality(const run_container_t *src_1,
                                            const run_container_t *src_2) {
     const bool if1 = run_container_is_full(src_1);
@@ -26021,6 +29210,7 @@ int run_container_intersection_cardinality(const run_container_t *src_1,
     return answer;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool run_container_intersect(const run_container_t *src_1,
                              const run_container_t *src_2) {
     const bool if1 = run_container_is_full(src_1);
@@ -26061,6 +29251,7 @@ bool run_container_intersect(const run_container_t *src_1,
 
 /* Compute the difference of src_1 and src_2 and write the result to
  * dst. It is assumed that dst is distinct from both src_1 and src_2. */
+CROARING_ALLOW_UNALIGNED
 void run_container_andnot(const run_container_t *src_1,
                           const run_container_t *src_2, run_container_t *dst) {
     // following Java implementation as of June 2016
@@ -26068,7 +29259,7 @@ void run_container_andnot(const run_container_t *src_1,
     if (dst->capacity < src_1->n_runs + src_2->n_runs)
         run_container_grow(dst, src_1->n_runs + src_2->n_runs, false);
 
-    dst->n_runs = 0;
+    int32_t n_out = 0;
 
     int rlepos1 = 0;
     int rlepos2 = 0;
@@ -26080,8 +29271,7 @@ void run_container_andnot(const run_container_t *src_1,
     while ((rlepos1 < src_1->n_runs) && (rlepos2 < src_2->n_runs)) {
         if (end <= start2) {
             // output the first run
-            dst->runs[dst->n_runs++] =
-                CROARING_MAKE_RLE16(start, end - start - 1);
+            dst->runs[n_out++] = CROARING_MAKE_RLE16(start, end - start - 1);
             rlepos1++;
             if (rlepos1 < src_1->n_runs) {
                 start = src_1->runs[rlepos1].value;
@@ -26096,7 +29286,7 @@ void run_container_andnot(const run_container_t *src_1,
             }
         } else {
             if (start < start2) {
-                dst->runs[dst->n_runs++] =
+                dst->runs[n_out++] =
                     CROARING_MAKE_RLE16(start, start2 - start - 1);
             }
             if (end2 < end) {
@@ -26111,14 +29301,15 @@ void run_container_andnot(const run_container_t *src_1,
         }
     }
     if (rlepos1 < src_1->n_runs) {
-        dst->runs[dst->n_runs++] = CROARING_MAKE_RLE16(start, end - start - 1);
+        dst->runs[n_out++] = CROARING_MAKE_RLE16(start, end - start - 1);
         rlepos1++;
         if (rlepos1 < src_1->n_runs) {
-            memcpy(dst->runs + dst->n_runs, src_1->runs + rlepos1,
+            memcpy(dst->runs + n_out, src_1->runs + rlepos1,
                    sizeof(rle16_t) * (src_1->n_runs - rlepos1));
-            dst->n_runs += src_1->n_runs - rlepos1;
+            n_out += src_1->n_runs - rlepos1;
         }
     }
+    dst->n_runs = n_out;
 }
 
 /*
@@ -26155,6 +29346,7 @@ void run_container_printf_as_uint32_array(const run_container_t *cont,
 /*
  * Validate the container. Returns true if valid.
  */
+CROARING_ALLOW_UNALIGNED
 bool run_container_validate(const run_container_t *run, const char **reason) {
     if (run->n_runs < 0) {
         *reason = "negative run count";
@@ -26204,11 +29396,24 @@ bool run_container_validate(const run_container_t *run, const char **reason) {
     return true;
 }
 
+CROARING_ALLOW_UNALIGNED
 int32_t run_container_write(const run_container_t *container, char *buf) {
     uint16_t cast_16 = container->n_runs;
-    memcpy(buf, &cast_16, sizeof(uint16_t));
+    uint16_t n_runs_le = croaring_htole16(cast_16);
+    memcpy(buf, &n_runs_le, sizeof(uint16_t));
+#if CROARING_IS_BIG_ENDIAN
+    char *out = buf + sizeof(uint16_t);
+    for (int32_t i = 0; i < container->n_runs; ++i) {
+        uint16_t v_le = croaring_htole16(container->runs[i].value);
+        uint16_t l_le = croaring_htole16(container->runs[i].length);
+        memcpy(out, &v_le, sizeof(uint16_t));
+        memcpy(out + sizeof(uint16_t), &l_le, sizeof(uint16_t));
+        out += sizeof(rle16_t);
+    }
+#else
     memcpy(buf + sizeof(uint16_t), container->runs,
            container->n_runs * sizeof(rle16_t));
+#endif
     return run_container_size_in_bytes(container);
 }
 
@@ -26217,16 +29422,29 @@ int32_t run_container_read(int32_t cardinality, run_container_t *container,
     (void)cardinality;
     uint16_t cast_16;
     memcpy(&cast_16, buf, sizeof(uint16_t));
-    container->n_runs = cast_16;
+    container->n_runs = croaring_letoh16(cast_16);
     if (container->n_runs > container->capacity)
         run_container_grow(container, container->n_runs, false);
     if (container->n_runs > 0) {
+#if CROARING_IS_BIG_ENDIAN
+        const char *in = buf + sizeof(uint16_t);
+        for (int32_t i = 0; i < container->n_runs; ++i) {
+            uint16_t v_le, l_le;
+            memcpy(&v_le, in, sizeof(uint16_t));
+            memcpy(&l_le, in + sizeof(uint16_t), sizeof(uint16_t));
+            container->runs[i].value = croaring_letoh16(v_le);
+            container->runs[i].length = croaring_letoh16(l_le);
+            in += sizeof(rle16_t);
+        }
+#else
         memcpy(container->runs, buf + sizeof(uint16_t),
                container->n_runs * sizeof(rle16_t));
+#endif
     }
     return run_container_size_in_bytes(container);
 }
 
+CROARING_ALLOW_UNALIGNED
 bool run_container_iterate(const run_container_t *cont, uint32_t base,
                            roaring_iterator iterator, void *ptr) {
     for (int i = 0; i < cont->n_runs; ++i) {
@@ -26239,6 +29457,7 @@ bool run_container_iterate(const run_container_t *cont, uint32_t base,
     return true;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool run_container_iterate64(const run_container_t *cont, uint32_t base,
                              roaring_iterator64 iterator, uint64_t high_bits,
                              void *ptr) {
@@ -26253,6 +29472,7 @@ bool run_container_iterate64(const run_container_t *cont, uint32_t base,
     return true;
 }
 
+CROARING_ALLOW_UNALIGNED
 bool run_container_is_subset(const run_container_t *container1,
                              const run_container_t *container2) {
     int i1 = 0, i2 = 0;
@@ -26284,53 +29504,13 @@ bool run_container_is_subset(const run_container_t *container1,
 // TODO: write smart_append_exclusive version to match the overloaded 1 param
 // Java version (or  is it even used?)
 
-// follows the Java implementation closely
-// length is the rle-value.  Ie, run [10,12) uses a length value 1.
 void run_container_smart_append_exclusive(run_container_t *src,
                                           const uint16_t start,
                                           const uint16_t length) {
-    int old_end;
-    rle16_t *last_run = src->n_runs ? src->runs + (src->n_runs - 1) : NULL;
-    rle16_t *appended_last_run = src->runs + src->n_runs;
-
-    if (!src->n_runs ||
-        (start > (old_end = last_run->value + last_run->length + 1))) {
-        *appended_last_run = CROARING_MAKE_RLE16(start, length);
-        src->n_runs++;
-        return;
-    }
-    if (old_end == start) {
-        // we merge
-        last_run->length += (length + 1);
-        return;
-    }
-    int new_end = start + length + 1;
-
-    if (start == last_run->value) {
-        // wipe out previous
-        if (new_end < old_end) {
-            *last_run = CROARING_MAKE_RLE16(new_end, old_end - new_end - 1);
-            return;
-        } else if (new_end > old_end) {
-            *last_run = CROARING_MAKE_RLE16(old_end, new_end - old_end - 1);
-            return;
-        } else {
-            src->n_runs--;
-            return;
-        }
-    }
-    last_run->length = start - last_run->value - 1;
-    if (new_end < old_end) {
-        *appended_last_run =
-            CROARING_MAKE_RLE16(new_end, old_end - new_end - 1);
-        src->n_runs++;
-    } else if (new_end > old_end) {
-        *appended_last_run =
-            CROARING_MAKE_RLE16(old_end, new_end - old_end - 1);
-        src->n_runs++;
-    }
+    src->n_runs = run_append_exclusive(src->runs, src->n_runs, start, length);
 }
 
+CROARING_ALLOW_UNALIGNED
 bool run_container_select(const run_container_t *container,
                           uint32_t *start_rank, uint32_t rank,
                           uint32_t *element) {
@@ -26346,6 +29526,7 @@ bool run_container_select(const run_container_t *container,
     return false;
 }
 
+CROARING_ALLOW_UNALIGNED
 int run_container_rank(const run_container_t *container, uint16_t x) {
     int sum = 0;
     uint32_t x32 = x;
@@ -26362,6 +29543,7 @@ int run_container_rank(const run_container_t *container, uint16_t x) {
     }
     return sum;
 }
+CROARING_ALLOW_UNALIGNED
 uint32_t run_container_rank_many(const run_container_t *container,
                                  uint64_t start_rank, const uint32_t *begin,
                                  const uint32_t *end, uint64_t *ans) {
@@ -26397,6 +29579,7 @@ uint32_t run_container_rank_many(const run_container_t *container,
     return iter - begin;
 }
 
+CROARING_ALLOW_UNALIGNED
 int run_container_get_index(const run_container_t *container, uint16_t x) {
     if (run_container_contains(container, x)) {
         int sum = 0;
@@ -26417,9 +29600,11 @@ int run_container_get_index(const run_container_t *container, uint16_t x) {
         return -1;
     }
 }
+#define CROARING_ENABLE_AVX512_RUN_CONTAINER_CARDINALITY 0
 
 #if defined(CROARING_IS_X64) && CROARING_COMPILER_SUPPORTS_AVX512
 
+#if CROARING_ENABLE_AVX512_RUN_CONTAINER_CARDINALITY
 CROARING_TARGET_AVX512
 CROARING_ALLOW_UNALIGNED
 /* Get the cardinality of `run'. Requires an actual computation. */
@@ -26446,6 +29631,7 @@ static inline int _avx512_run_container_cardinality(
 }
 
 CROARING_UNTARGET_AVX512
+#endif  // CROARING_ENABLE_AVX512_RUN_CONTAINER_CARDINALITY
 
 CROARING_TARGET_AVX2
 CROARING_ALLOW_UNALIGNED
@@ -26461,7 +29647,7 @@ static inline int _avx2_run_container_cardinality(const run_container_t *run) {
     if (n_runs > step) {
         __m256i total = _mm256_setzero_si256();
         for (; k + step <= n_runs; k += step) {
-            __m256i ymm1 = _mm256_lddqu_si256((const __m256i *)(runs + k));
+            __m256i ymm1 = _mm256_loadu_si256((const __m256i *)(runs + k));
             __m256i justlengths = _mm256_srli_epi32(ymm1, 16);
             total = _mm256_add_epi32(total, justlengths);
         }
@@ -26522,6 +29708,7 @@ int _avx2_run_container_to_uint32_array(void *vout, const run_container_t *cont,
 CROARING_UNTARGET_AVX2
 
 /* Get the cardinality of `run'. Requires an actual computation. */
+CROARING_ALLOW_UNALIGNED
 static inline int _scalar_run_container_cardinality(
     const run_container_t *run) {
     const int32_t n_runs = run->n_runs;
@@ -26538,7 +29725,6 @@ static inline int _scalar_run_container_cardinality(
 
 int run_container_cardinality(const run_container_t *run) {
     // Empirically AVX-512 is not always faster than AVX2
-#define CROARING_ENABLE_AVX512_RUN_CONTAINER_CARDINALITY 0
 #if CROARING_COMPILER_SUPPORTS_AVX512 && \
     CROARING_ENABLE_AVX512_RUN_CONTAINER_CARDINALITY
     if (croaring_hardware_support() & ROARING_SUPPORTS_AVX512) {
@@ -26552,6 +29738,7 @@ int run_container_cardinality(const run_container_t *run) {
     }
 }
 
+CROARING_ALLOW_UNALIGNED
 int _scalar_run_container_to_uint32_array(void *vout,
                                           const run_container_t *cont,
                                           uint32_t base) {
@@ -26704,6 +29891,13 @@ void roaring_aligned_free(void* p) { global_memory_hook.aligned_free(p); }
 // Include after roaring.h
 #line 16 "submodules/CRoaring/src/roaring.c"
 
+// These functions are not in a namespace: in C++, declaring them in
+// roaring::api would declare other functions, which are not defined.
+extern inline int roaring_trailing_zeroes(unsigned long long input_num);
+extern inline int roaring_leading_zeroes(unsigned long long input_num);
+extern inline uint16_t croaring_loadu_u16(const void *p);
+extern inline uint64_t croaring_loadu_u64(const void *p);
+
 #ifdef __cplusplus
 using namespace ::roaring::internal;
 
@@ -26716,8 +29910,6 @@ namespace api {
 #define CROARING_SERIALIZATION_CONTAINER 2
 extern inline bool roaring_bitmap_contains(const roaring_bitmap_t *r,
                                            uint32_t val);
-extern inline int roaring_trailing_zeroes(unsigned long long input_num);
-extern inline int roaring_leading_zeroes(unsigned long long input_num);
 extern inline void roaring_bitmap_init_cleared(roaring_bitmap_t *r);
 extern inline bool roaring_bitmap_get_copy_on_write(const roaring_bitmap_t *r);
 extern inline void roaring_bitmap_set_copy_on_write(roaring_bitmap_t *r,
@@ -26791,6 +29983,10 @@ bool roaring_bitmap_init_with_capacity(roaring_bitmap_t *r, uint32_t cap) {
     return ra_init_with_capacity(&r->high_low_container, cap);
 }
 
+// This is the body of the loop of roaring_bitmap_add_many: it is slower when it
+// is not inlined. Its size is close to the limit of clang, which may inline it
+// or not depending on the rest of the source file.
+CROARING_ALWAYS_INLINE
 static inline void add_bulk_impl(roaring_bitmap_t *r,
                                  roaring_bulk_context_t *context,
                                  uint32_t val) {
@@ -26848,6 +30044,17 @@ void roaring_bitmap_add_many(roaring_bitmap_t *r, size_t n_args,
 
 void roaring_bitmap_add_bulk(roaring_bitmap_t *r,
                              roaring_bulk_context_t *context, uint32_t val) {
+    // contains_bulk caches a shared wrapper. container_add releases that
+    // wrapper, so unshare it first and keep the container this bitmap owns.
+    // This is not in add_bulk_impl because roaring_bitmap_add_many never caches
+    // a shared wrapper, and the additional code makes it slower.
+    if (context->container != NULL && context->key == (uint16_t)(val >> 16) &&
+        context->typecode == SHARED_CONTAINER_TYPE) {
+        ra_unshare_container_at_index(&r->high_low_container,
+                                      (uint16_t)context->idx);
+        context->container = ra_get_container_at_index(
+            &r->high_low_container, (uint16_t)context->idx, &context->typecode);
+    }
     add_bulk_impl(r, context, val);
 }
 
@@ -26916,8 +30123,9 @@ roaring_bitmap_t *roaring_bitmap_from_range(uint64_t min, uint64_t max,
     if (max <= min) return NULL;
     roaring_bitmap_t *answer = roaring_bitmap_create();
     if (step >= (1 << 16)) {
-        for (uint32_t value = (uint32_t)min; value < max; value += step) {
-            roaring_bitmap_add(answer, value);
+        // 64-bit counter: max may be 2^32, which a uint32_t never reaches
+        for (uint64_t value = min; value < max; value += step) {
+            roaring_bitmap_add(answer, (uint32_t)value);
         }
         return answer;
     }
@@ -27234,7 +30442,14 @@ roaring_bitmap_t *roaring_bitmap_copy(const roaring_bitmap_t *r) {
 
 bool roaring_bitmap_overwrite(roaring_bitmap_t *dest,
                               const roaring_bitmap_t *src) {
-    roaring_bitmap_set_copy_on_write(dest, is_cow(src));
+    if (dest == src) return true;
+    // ra_overwrite() frees dest's containers, shared or not. Setting the flag
+    // with roaring_bitmap_set_copy_on_write() would first copy the shared ones.
+    if (is_cow(src)) {
+        dest->high_low_container.flags |= ROARING_FLAG_COW;
+    } else {
+        dest->high_low_container.flags &= ~ROARING_FLAG_COW;
+    }
     return ra_overwrite(&src->high_low_container, &dest->high_low_container,
                         is_cow(src));
 }
@@ -27388,12 +30603,17 @@ void roaring_bitmap_remove_many(roaring_bitmap_t *r, size_t n_args,
     if (n_args == 0 || r->high_low_container.size == 0) {
         return;
     }
+    bool has_empty = false;
     int32_t pos =
         -1;  // position of the container used in the previous iteration
     for (size_t i = 0; i < n_args; i++) {
         uint16_t key = (uint16_t)(vals[i] >> 16);
         if (pos < 0 || key != r->high_low_container.keys[pos]) {
             pos = ra_get_index(&r->high_low_container, key);
+            if (pos >= 0) {
+                ra_unshare_container_at_index(&r->high_low_container,
+                                              (uint16_t)pos);
+            }
         }
         if (pos >= 0) {
             uint8_t new_typecode;
@@ -27408,13 +30628,27 @@ void roaring_bitmap_remove_many(roaring_bitmap_t *r, size_t n_args,
                                                       pos, key, new_container,
                                                       new_typecode);
             }
+            // Removing the entry now would shift the rest of the directory:
+            // leave the empty container in place and compact at the end.
             if (!container_nonzero_cardinality(new_container, new_typecode)) {
-                container_free(new_container, new_typecode);
-                ra_remove_at_index(&r->high_low_container, pos);
-                pos = -1;
+                has_empty = true;
             }
         }
     }
+    if (!has_empty) return;
+    roaring_array_t *ra = &r->high_low_container;
+    int32_t dst = 0;
+    for (int32_t src = 0; src < ra->size; src++) {
+        container_t *c = ra->containers[src];
+        const uint8_t type = ra->typecodes[src];
+        if (container_nonzero_cardinality(c, type)) {
+            ra_replace_key_and_container_at_index(ra, dst++, ra->keys[src], c,
+                                                  type);
+        } else {
+            container_free(c, type);
+        }
+    }
+    ra->size = dst;
 }
 
 // there should be some SIMD optimizations possible here
@@ -27471,9 +30705,10 @@ roaring_bitmap_t *roaring_bitmap_or_many(size_t number,
         return roaring_bitmap_copy(x[0]);
     }
     roaring_bitmap_t *answer =
-        roaring_bitmap_lazy_or(x[0], x[1], LAZY_OR_BITSET_CONVERSION);
+        roaring_bitmap_lazy_or(x[0], x[1], CROARING_LAZY_OR_BITSET_CONVERSION);
     for (size_t i = 2; i < number; i++) {
-        roaring_bitmap_lazy_or_inplace(answer, x[i], LAZY_OR_BITSET_CONVERSION);
+        roaring_bitmap_lazy_or_inplace(answer, x[i],
+                                       CROARING_LAZY_OR_BITSET_CONVERSION);
     }
     roaring_bitmap_repair_after_lazy(answer);
     return answer;
@@ -27642,9 +30877,257 @@ roaring_bitmap_t *roaring_bitmap_or(const roaring_bitmap_t *x1,
     return answer;
 }
 
+// How roaring_inplace_merge_bulk combines a pair of containers with the same
+// key.
+typedef enum {
+    ROARING_MERGE_OR,
+    ROARING_MERGE_XOR,
+    ROARING_MERGE_LAZY_OR,         // lazy union, no bitset conversion
+    ROARING_MERGE_LAZY_OR_BITSET,  // lazy union, converting to bitsets first
+    ROARING_MERGE_LAZY_XOR,
+} roaring_merge_op_t;
+
+// Lazy in-place union of c2 into c1, which must not be full. Takes ownership
+// of c1 and returns the result, as roaring_bitmap_lazy_or_inplace does.
+static container_t *roaring_lazy_ior_pair(container_t *c1, uint8_t type1,
+                                          const container_t *c2, uint8_t type2,
+                                          bool bitsetconversion,
+                                          uint8_t *result_type) {
+    if ((bitsetconversion == false) ||
+        (get_container_type(c1, type1) == BITSET_CONTAINER_TYPE)) {
+        c1 = get_writable_copy_if_shared(c1, &type1);
+    } else {
+        // convert to bitset
+        container_t *old_c1 = c1;
+        uint8_t old_type1 = type1;
+        c1 = container_mutable_unwrap_shared(c1, &type1);
+        c1 = container_to_bitset(c1, type1);
+        container_free(old_c1, old_type1);
+        type1 = BITSET_CONTAINER_TYPE;
+    }
+    container_t *c = container_lazy_ior(c1, type1, c2, type2, result_type);
+    if (c != c1) {  // in this instance a new container was created,
+                    // and we need to free the old one
+        container_free(c1, type1);
+    }
+    return c;
+}
+
+// Lazy in-place symmetric difference of c1 and c2. Takes ownership of c1 and
+// returns the result, which may be empty.
+static container_t *roaring_lazy_ixor_pair(container_t *c1, uint8_t type1,
+                                           const container_t *c2, uint8_t type2,
+                                           uint8_t *result_type) {
+    // We do the computation "in place" only when c1 is not a shared
+    // container. Rationale: using a shared container safely with in
+    // place computation would require making a copy and then doing the
+    // computation in place which is likely less efficient than avoiding
+    // in place entirely and always generating a new container.
+    container_t *c;
+    if (type1 == SHARED_CONTAINER_TYPE) {
+        c = container_lazy_xor(c1, type1, c2, type2, result_type);
+        shared_container_free(CAST_shared(c1));  // release
+    } else {
+        c = container_lazy_ixor(c1, type1, c2, type2, result_type);
+    }
+    return c;
+}
+
+// Finishes an in-place union or symmetric difference (op) once the structure
+// of x1 must change: a key of x2 must be inserted, or (xor) a pair of
+// containers cancelled out. Doing so in place would move the rest of x1 once
+// per changed key, which is quadratic when many keys are interleaved, so the
+// rest is merged into a new array in one pass instead. [0, dst) of x1 is
+// final; left and right are the positions in x1 and x2 where the merge
+// resumes. Xor may pass dst < left to drop the emptied container at dst.
+static void roaring_inplace_merge_bulk(roaring_bitmap_t *x1,
+                                       const roaring_bitmap_t *x2, int dst,
+                                       int left, int right,
+                                       roaring_merge_op_t op) {
+    roaring_array_t *ra1 = &x1->high_low_container;
+    const roaring_array_t *ra2 = &x2->high_low_container;
+    const bool cow2 = is_cow(x2);
+    const int length1 = ra1->size;
+    const int length2 = ra2->size;
+
+    int distinct = 0;
+    {
+        int l = left, r = right;
+        while (l < length1 && r < length2) {
+            uint16_t k1 = ra1->keys[l];
+            uint16_t k2 = ra2->keys[r];
+            if (k1 < k2) {
+                l++;
+            } else if (k1 > k2) {
+                r++;
+            } else {
+                l++;
+                r++;
+            }
+            distinct++;
+        }
+        distinct += (length1 - l) + (length2 - r);
+    }
+    const int total = dst + distinct;
+
+    roaring_array_t merged;
+    ra_init_with_capacity(&merged, total > 0 ? (uint32_t)total : 1);
+
+    for (int i = 0; i < dst; i++) {
+        ra_append(&merged, ra1->keys[i], ra1->containers[i], ra1->typecodes[i]);
+    }
+
+    uint8_t result_type = 0;
+    while (left < length1 && right < length2) {
+        uint16_t k1 = ra1->keys[left];
+        uint16_t k2 = ra2->keys[right];
+        if (k1 < k2) {
+            ra_append(&merged, k1, ra1->containers[left], ra1->typecodes[left]);
+            left++;
+        } else if (k1 > k2) {
+            uint8_t type2 = ra2->typecodes[right];
+            container_t *c2 =
+                get_copy_of_container(ra2->containers[right], &type2, cow2);
+            if (cow2) {
+                ra_set_container_at_index(ra2, right, c2, type2);
+            }
+            ra_append(&merged, k2, c2, type2);
+            right++;
+        } else {
+            uint8_t type1 = ra1->typecodes[left];
+            container_t *c1 = ra1->containers[left];
+            uint8_t type2 = ra2->typecodes[right];
+            container_t *c2 = ra2->containers[right];
+            if (op == ROARING_MERGE_XOR || op == ROARING_MERGE_LAZY_XOR) {
+                container_t *c;
+                if (op == ROARING_MERGE_LAZY_XOR) {
+                    c = roaring_lazy_ixor_pair(c1, type1, c2, type2,
+                                               &result_type);
+                } else if (type1 == SHARED_CONTAINER_TYPE) {
+                    c = container_xor(c1, type1, c2, type2, &result_type);
+                    shared_container_free(CAST_shared(c1));
+                } else {
+                    c = container_ixor(c1, type1, c2, type2, &result_type);
+                }
+                if (container_nonzero_cardinality(c, result_type)) {
+                    ra_append(&merged, k1, c, result_type);
+                } else {
+                    container_free(c, result_type);
+                }
+            } else if (container_is_full(c1, type1)) {
+                ra_append(&merged, k1, c1, type1);
+            } else if (op == ROARING_MERGE_OR) {
+                container_t *c =
+                    (type1 == SHARED_CONTAINER_TYPE)
+                        ? container_or(c1, type1, c2, type2, &result_type)
+                        : container_ior(c1, type1, c2, type2, &result_type);
+                if (c != c1) {
+                    container_free(c1, type1);
+                }
+                ra_append(&merged, k1, c, result_type);
+            } else {
+                container_t *c = roaring_lazy_ior_pair(
+                    c1, type1, c2, type2, op == ROARING_MERGE_LAZY_OR_BITSET,
+                    &result_type);
+                ra_append(&merged, k1, c, result_type);
+            }
+            left++;
+            right++;
+        }
+    }
+    for (; left < length1; left++) {
+        ra_append(&merged, ra1->keys[left], ra1->containers[left],
+                  ra1->typecodes[left]);
+    }
+    for (; right < length2; right++) {
+        uint8_t type2 = ra2->typecodes[right];
+        container_t *c2 =
+            get_copy_of_container(ra2->containers[right], &type2, cow2);
+        if (cow2) {
+            ra_set_container_at_index(ra2, right, c2, type2);
+        }
+        ra_append(&merged, ra2->keys[right], c2, type2);
+    }
+
+    merged.flags = ra1->flags;
+    ra_clear_without_containers(ra1);
+    *ra1 = merged;
+}
+
+// Union of x2 into x1 when x2 has few containers compared to x1. We find each
+// key of x2 by galloping, and we insert the new containers by moving the
+// containers of x1 once, block by block, from the back.
+static void roaring_inplace_union_few(roaring_bitmap_t *x1,
+                                      const roaring_bitmap_t *x2) {
+    roaring_array_t *ra1 = &x1->high_low_container;
+    const roaring_array_t *ra2 = &x2->high_low_container;
+    const bool cow2 = is_cow(x2);
+    const int32_t length1 = ra1->size;
+    const int32_t length2 = ra2->size;
+    uint8_t result_type = 0;
+
+    // Union of the containers with a key in both, counting the other ones.
+    int32_t added = 0;
+    int32_t pos1 = -1;
+    for (int32_t pos2 = 0; pos2 < length2; pos2++) {
+        const uint16_t key = ra2->keys[pos2];
+        pos1 = ra_advance_until(ra1, key, pos1);
+        if (pos1 == length1 || ra1->keys[pos1] != key) {
+            added++;
+            pos1--;  // The next key may be at the same position.
+            continue;
+        }
+        uint8_t type1 = ra1->typecodes[pos1];
+        container_t *c1 = ra1->containers[pos1];
+        if (container_is_full(c1, type1)) continue;
+        container_t *c2 = ra2->containers[pos2];
+        uint8_t type2 = ra2->typecodes[pos2];
+        container_t *c =
+            (type1 == SHARED_CONTAINER_TYPE)
+                ? container_or(c1, type1, c2, type2, &result_type)
+                : container_ior(c1, type1, c2, type2, &result_type);
+        if (c != c1) {
+            container_free(c1, type1);
+        }
+        ra_set_container_at_index(ra1, pos1, c, result_type);
+    }
+    if (added == 0) return;
+
+    // Insertion of the other containers, from the back: the containers of x1
+    // from index 'end' on are already in place.
+    extend_array(ra1, added);
+    int32_t end = length1;
+    int32_t dst = length1 + added;
+    for (int32_t pos2 = length2 - 1; pos2 >= 0 && dst > end; pos2--) {
+        const uint16_t key = ra2->keys[pos2];
+        int32_t i = binarySearch(ra1->keys, end, key);
+        if (i >= 0) continue;
+        i = -i - 1;
+        const int32_t n = end - i;
+        dst -= n;
+        memmove(ra1->keys + dst, ra1->keys + i, n * sizeof(uint16_t));
+        memmove(ra1->containers + dst, ra1->containers + i,
+                n * sizeof(container_t *));
+        memmove(ra1->typecodes + dst, ra1->typecodes + i, n * sizeof(uint8_t));
+        dst--;
+        uint8_t type2 = ra2->typecodes[pos2];
+        container_t *c2 =
+            get_copy_of_container(ra2->containers[pos2], &type2, cow2);
+        if (cow2) {
+            ra_set_container_at_index(ra2, pos2, c2, type2);
+        }
+        ra1->keys[dst] = key;
+        ra1->containers[dst] = c2;
+        ra1->typecodes[dst] = type2;
+        end = i;
+    }
+    ra1->size = length1 + added;
+}
+
 // inplace or (modifies its first argument).
 void roaring_bitmap_or_inplace(roaring_bitmap_t *x1,
                                const roaring_bitmap_t *x2) {
+    if (x1 == x2) return;
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -27653,6 +31136,11 @@ void roaring_bitmap_or_inplace(roaring_bitmap_t *x1,
 
     if (0 == length1) {
         roaring_bitmap_overwrite(x1, x2);
+        return;
+    }
+    // Merging would visit all the containers of x1.
+    if ((int64_t)length2 * 32 < length1) {
+        roaring_inplace_union_few(x1, x2);
         return;
     }
     int pos1 = 0, pos2 = 0;
@@ -27686,27 +31174,14 @@ void roaring_bitmap_or_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
-                                                        (uint16_t)pos2, &type2);
-            c2 = get_copy_of_container(c2, &type2, is_cow(x2));
-            if (is_cow(x2)) {
-                ra_set_container_at_index(&x2->high_low_container, pos2, c2,
-                                          type2);
-            }
-
-            // container_t *c2_clone = container_clone(c2, type2);
-            ra_insert_new_key_value_at(&x1->high_low_container, pos1, s2, c2,
-                                       type2);
-            pos1++;
-            length1++;
-            pos2++;
-            if (pos2 == length2) break;
-            s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       ROARING_MERGE_OR);
+            return;
         }
     }
     if (pos1 == length1) {
@@ -27796,7 +31271,11 @@ roaring_bitmap_t *roaring_bitmap_xor(const roaring_bitmap_t *x1,
 
 void roaring_bitmap_xor_inplace(roaring_bitmap_t *x1,
                                 const roaring_bitmap_t *x2) {
-    assert(x1 != x2);
+    if (x1 == x2) {  // empty, keeping the capacity
+        ra_clear_containers(&x1->high_low_container);
+        x1->high_low_container.size = 0;
+        return;
+    }
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -27842,8 +31321,9 @@ void roaring_bitmap_xor_inplace(roaring_bitmap_t *x1,
                 ++pos1;
             } else {
                 container_free(c, result_type);
-                ra_remove_at_index(&x1->high_low_container, pos1);
-                --length1;
+                roaring_inplace_merge_bulk(x1, x2, pos1, pos1 + 1, pos2 + 1,
+                                           ROARING_MERGE_XOR);
+                return;
             }
 
             ++pos2;
@@ -27853,26 +31333,14 @@ void roaring_bitmap_xor_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
-                                                        (uint16_t)pos2, &type2);
-            c2 = get_copy_of_container(c2, &type2, is_cow(x2));
-            if (is_cow(x2)) {
-                ra_set_container_at_index(&x2->high_low_container, pos2, c2,
-                                          type2);
-            }
-
-            ra_insert_new_key_value_at(&x1->high_low_container, pos1, s2, c2,
-                                       type2);
-            pos1++;
-            length1++;
-            pos2++;
-            if (pos2 == length2) break;
-            s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       ROARING_MERGE_XOR);
+            return;
         }
     }
     if (pos1 == length1) {
@@ -27950,7 +31418,11 @@ roaring_bitmap_t *roaring_bitmap_andnot(const roaring_bitmap_t *x1,
 
 void roaring_bitmap_andnot_inplace(roaring_bitmap_t *x1,
                                    const roaring_bitmap_t *x2) {
-    assert(x1 != x2);
+    if (x1 == x2) {  // empty, keeping the capacity
+        ra_clear_containers(&x1->high_low_container);
+        x1->high_low_container.size = 0;
+        return;
+    }
 
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
@@ -28054,7 +31526,10 @@ uint64_t roaring_bitmap_get_cardinality(const roaring_bitmap_t *r) {
 uint64_t roaring_bitmap_range_cardinality(const roaring_bitmap_t *r,
                                           uint64_t range_start,
                                           uint64_t range_end) {
-    if (range_start >= range_end || range_start > (uint64_t)UINT32_MAX + 1) {
+    if (range_end > (uint64_t)UINT32_MAX + 1) {
+        range_end = (uint64_t)UINT32_MAX + 1;
+    }
+    if (range_start >= range_end) {
         return 0;
     }
     return roaring_bitmap_range_cardinality_closed(r, (uint32_t)range_start,
@@ -28077,18 +31552,23 @@ uint64_t roaring_bitmap_range_cardinality_closed(const roaring_bitmap_t *r,
 
     uint64_t card = 0;
 
+    // In the first and last containers, container_range_cardinality() counts
+    // the values in the range: in a bitset, subtracting ranks would count
+    // every value below the range, twice.
     int i = ra_get_index(ra, minhb);
     if (i >= 0) {
         if (minhb == maxhb) {
-            card += container_rank(ra->containers[i], ra->typecodes[i],
-                                   range_end & 0xffff);
-        } else {
+            return (uint64_t)container_range_cardinality(
+                ra->containers[i], ra->typecodes[i], range_start & 0xffff,
+                range_end & 0xffff);
+        }
+        if ((range_start & 0xffff) == 0) {
             card +=
                 container_get_cardinality(ra->containers[i], ra->typecodes[i]);
-        }
-        if ((range_start & 0xffff) != 0) {
-            card -= container_rank(ra->containers[i], ra->typecodes[i],
-                                   (range_start & 0xffff) - 1);
+        } else {
+            card +=
+                container_range_cardinality(ra->containers[i], ra->typecodes[i],
+                                            range_start & 0xffff, 0xffff);
         }
         i++;
     } else {
@@ -28101,8 +31581,8 @@ uint64_t roaring_bitmap_range_cardinality_closed(const roaring_bitmap_t *r,
             card +=
                 container_get_cardinality(ra->containers[i], ra->typecodes[i]);
         } else if (key == maxhb) {
-            card += container_rank(ra->containers[i], ra->typecodes[i],
-                                   range_end & 0xffff);
+            card += container_range_cardinality(
+                ra->containers[i], ra->typecodes[i], 0, range_end & 0xffff);
             break;
         } else {
             break;
@@ -28209,9 +31689,18 @@ size_t roaring_bitmap_serialize(const roaring_bitmap_t *r, char *buf) {
         return roaring_bitmap_portable_serialize(r, buf + 1) + 1;
     } else {
         buf[0] = CROARING_SERIALIZATION_ARRAY_UINT32;
-        memcpy(buf + 1, &cardinality, sizeof(uint32_t));
-        roaring_bitmap_to_uint32_array(
-            r, (uint32_t *)(buf + 1 + sizeof(uint32_t)));
+        uint32_t card_le = croaring_htole32((uint32_t)cardinality);
+        memcpy(buf + 1, &card_le, sizeof(uint32_t));
+        uint32_t *out = (uint32_t *)(buf + 1 + sizeof(uint32_t));
+        roaring_bitmap_to_uint32_array(r, out);
+#if CROARING_IS_BIG_ENDIAN
+        for (uint64_t i = 0; i < cardinality; ++i) {
+            uint32_t v;
+            memcpy(&v, out + i, sizeof(uint32_t));
+            v = croaring_htole32(v);
+            memcpy(out + i, &v, sizeof(uint32_t));
+        }
+#endif
         return 1 + (size_t)sizeasarray;
     }
 }
@@ -28270,9 +31759,11 @@ roaring_bitmap_t *roaring_bitmap_deserialize(const void *buf) {
         uint32_t card;
 
         memcpy(&card, bufaschar + 1, sizeof(uint32_t));
+        card = croaring_letoh32(card);
 
-        const uint32_t *elems =
-            (const uint32_t *)(bufaschar + 1 + sizeof(uint32_t));
+        // The elements may not be aligned: keep a byte pointer and read
+        // with memcpy rather than forming a misaligned uint32_t pointer.
+        const char *elems = bufaschar + 1 + sizeof(uint32_t);
 
         roaring_bitmap_t *bitmap = roaring_bitmap_create();
         if (bitmap == NULL) {
@@ -28280,9 +31771,9 @@ roaring_bitmap_t *roaring_bitmap_deserialize(const void *buf) {
         }
         roaring_bulk_context_t context = CROARING_ZERO_INITIALIZER;
         for (uint32_t i = 0; i < card; i++) {
-            // elems may not be aligned, read with memcpy
             uint32_t elem;
-            memcpy(&elem, elems + i, sizeof(elem));
+            memcpy(&elem, elems + i * sizeof(uint32_t), sizeof(elem));
+            elem = croaring_letoh32(elem);
             roaring_bitmap_add_bulk(bitmap, &context, elem);
         }
         return bitmap;
@@ -28308,14 +31799,16 @@ roaring_bitmap_t *roaring_bitmap_deserialize_safe(const void *buf,
         /* This looks like a compressed set of uint32_t elements */
         uint32_t card;
         memcpy(&card, bufaschar + 1, sizeof(uint32_t));
+        card = croaring_letoh32(card);
 
         // Check the buffer is big enough to contain card uint32_t elements
         if (maxbytes < 1 + sizeof(uint32_t) + card * sizeof(uint32_t)) {
             return NULL;
         }
 
-        const uint32_t *elems =
-            (const uint32_t *)(bufaschar + 1 + sizeof(uint32_t));
+        // The elements may not be aligned: keep a byte pointer and read
+        // with memcpy rather than forming a misaligned uint32_t pointer.
+        const char *elems = bufaschar + 1 + sizeof(uint32_t);
 
         roaring_bitmap_t *bitmap = roaring_bitmap_create();
         if (bitmap == NULL) {
@@ -28323,9 +31816,9 @@ roaring_bitmap_t *roaring_bitmap_deserialize_safe(const void *buf,
         }
         roaring_bulk_context_t context = CROARING_ZERO_INITIALIZER;
         for (uint32_t i = 0; i < card; i++) {
-            // elems may not be aligned, read with memcpy
             uint32_t elem;
-            memcpy((char *)&elem, (char *)(elems + i), sizeof(elem));
+            memcpy(&elem, elems + i * sizeof(uint32_t), sizeof(elem));
+            elem = croaring_letoh32(elem);
             roaring_bitmap_add_bulk(bitmap, &context, elem);
         }
         return bitmap;
@@ -28562,12 +32055,37 @@ uint32_t roaring_uint32_iterator_read(roaring_uint32_iterator_t *it,
             it->has_value = true;
             it->current_value = it->highbits | low16;
             // If the container still has values, we must have stopped because
-            // we skipped enough values.
+            // we read enough values.
             assert(ret == count);
             return ret;
         }
         it->container_index++;
         it->has_value = loadfirstvalue(it);
+    }
+    return ret;
+}
+
+uint32_t roaring_uint32_iterator_read_backward(roaring_uint32_iterator_t *it,
+                                               uint32_t *buf, uint32_t count) {
+    uint32_t ret = 0;
+    while (it->has_value && ret < count) {
+        uint32_t consumed;
+        uint16_t low16 = (uint16_t)it->current_value;
+        bool has_value = container_iterator_read_backward_into_uint32(
+            it->container, it->typecode, &it->container_it, it->highbits, buf,
+            count - ret, &consumed, &low16);
+        ret += consumed;
+        buf += consumed;
+        if (has_value) {
+            it->has_value = true;
+            it->current_value = it->highbits | low16;
+            // If the container still has values, we must have stopped because
+            // we read enough values.
+            assert(ret == count);
+            return ret;
+        }
+        it->container_index--;
+        it->has_value = loadlastvalue(it);
     }
     return ret;
 }
@@ -28618,6 +32136,72 @@ uint32_t roaring_uint32_iterator_skip_backward(roaring_uint32_iterator_t *it,
         // Moving to the previous container counts as consuming one more skip.
         it->container_index--;
         it->has_value = loadlastvalue(it);
+    }
+    return ret;
+}
+
+size_t roaring_uint32_iterator_read_ranges(roaring_uint32_iterator_t *it,
+                                           roaring_uint32_range_closed_t *buf,
+                                           size_t count) {
+    size_t ret = 0;
+    while (it->has_value && ret < count) {
+        buf[ret].min = it->current_value;
+        for (;;) {
+            uint16_t low16 = (uint16_t)it->current_value;
+            bool container_has_more;
+            uint16_t run_end_low16 = container_iterator_find_run_end(
+                it->container, it->typecode, &it->container_it, &low16,
+                &container_has_more);
+            buf[ret].max = it->highbits | run_end_low16;
+
+            if (container_has_more) {
+                it->current_value = it->highbits | low16;
+                break;
+            }
+            // Move to next container
+            it->container_index++;
+            it->has_value = loadfirstvalue(it);
+            // Continue merging only if the run reached the container
+            // boundary and the next container starts exactly at max+1.
+            if (run_end_low16 != UINT16_MAX || !it->has_value ||
+                it->current_value != buf[ret].max + 1) {
+                break;
+            }
+        }
+        ret++;
+    }
+    return ret;
+}
+
+size_t roaring_uint32_iterator_read_prev_ranges(
+    roaring_uint32_iterator_t *it, roaring_uint32_range_closed_t *buf,
+    size_t count) {
+    size_t ret = 0;
+    while (it->has_value && ret < count) {
+        buf[ret].max = it->current_value;
+        for (;;) {
+            uint16_t low16 = (uint16_t)it->current_value;
+            bool container_has_more;
+            uint16_t run_start_low16 = container_iterator_find_run_start(
+                it->container, it->typecode, &it->container_it, &low16,
+                &container_has_more);
+            buf[ret].min = it->highbits | run_start_low16;
+
+            if (container_has_more) {
+                it->current_value = it->highbits | low16;
+                break;
+            }
+            // Move to previous container
+            it->container_index--;
+            it->has_value = loadlastvalue(it);
+            // Continue merging only if the run reached the container
+            // boundary and the previous container ends exactly at min-1.
+            if (run_start_low16 != 0 || !it->has_value ||
+                it->current_value != buf[ret].min - 1) {
+                break;
+            }
+        }
+        ret++;
     }
     return ret;
 }
@@ -28687,114 +32271,13 @@ bool roaring_bitmap_is_subset(const roaring_bitmap_t *r1,
         return false;
 }
 
-static void insert_flipped_container(roaring_array_t *ans_arr,
-                                     const roaring_array_t *x1_arr, uint16_t hb,
-                                     uint16_t lb_start, uint16_t lb_end) {
-    const int i = ra_get_index(x1_arr, hb);
-    const int j = ra_get_index(ans_arr, hb);
-    uint8_t ctype_in, ctype_out;
-    container_t *flipped_container = NULL;
-    if (i >= 0) {
-        container_t *container_to_flip =
-            ra_get_container_at_index(x1_arr, (uint16_t)i, &ctype_in);
-        flipped_container =
-            container_not_range(container_to_flip, ctype_in, (uint32_t)lb_start,
-                                (uint32_t)(lb_end + 1), &ctype_out);
-
-        if (container_nonzero_cardinality(flipped_container, ctype_out))
-            ra_insert_new_key_value_at(ans_arr, -j - 1, hb, flipped_container,
-                                       ctype_out);
-        else {
-            container_free(flipped_container, ctype_out);
-        }
-    } else {
-        flipped_container = container_range_of_ones(
-            (uint32_t)lb_start, (uint32_t)(lb_end + 1), &ctype_out);
-        ra_insert_new_key_value_at(ans_arr, -j - 1, hb, flipped_container,
-                                   ctype_out);
-    }
-}
-
-static void inplace_flip_container(roaring_array_t *x1_arr, uint16_t hb,
-                                   uint16_t lb_start, uint16_t lb_end) {
-    const int i = ra_get_index(x1_arr, hb);
-    uint8_t ctype_in, ctype_out;
-    container_t *flipped_container = NULL;
-    if (i >= 0) {
-        container_t *container_to_flip =
-            ra_get_container_at_index(x1_arr, (uint16_t)i, &ctype_in);
-        flipped_container = container_inot_range(
-            container_to_flip, ctype_in, (uint32_t)lb_start,
-            (uint32_t)(lb_end + 1), &ctype_out);
-        // if a new container was created, the old one was already freed
-        if (container_nonzero_cardinality(flipped_container, ctype_out)) {
-            ra_set_container_at_index(x1_arr, i, flipped_container, ctype_out);
-        } else {
-            container_free(flipped_container, ctype_out);
-            ra_remove_at_index(x1_arr, i);
-        }
-
-    } else {
-        flipped_container = container_range_of_ones(
-            (uint32_t)lb_start, (uint32_t)(lb_end + 1), &ctype_out);
-        ra_insert_new_key_value_at(x1_arr, -i - 1, hb, flipped_container,
-                                   ctype_out);
-    }
-}
-
-static void insert_fully_flipped_container(roaring_array_t *ans_arr,
-                                           const roaring_array_t *x1_arr,
-                                           uint16_t hb) {
-    const int i = ra_get_index(x1_arr, hb);
-    const int j = ra_get_index(ans_arr, hb);
-    uint8_t ctype_in, ctype_out;
-    container_t *flipped_container = NULL;
-    if (i >= 0) {
-        container_t *container_to_flip =
-            ra_get_container_at_index(x1_arr, (uint16_t)i, &ctype_in);
-        flipped_container =
-            container_not(container_to_flip, ctype_in, &ctype_out);
-        if (container_nonzero_cardinality(flipped_container, ctype_out))
-            ra_insert_new_key_value_at(ans_arr, -j - 1, hb, flipped_container,
-                                       ctype_out);
-        else {
-            container_free(flipped_container, ctype_out);
-        }
-    } else {
-        flipped_container = container_range_of_ones(0U, 0x10000U, &ctype_out);
-        ra_insert_new_key_value_at(ans_arr, -j - 1, hb, flipped_container,
-                                   ctype_out);
-    }
-}
-
-static void inplace_fully_flip_container(roaring_array_t *x1_arr, uint16_t hb) {
-    const int i = ra_get_index(x1_arr, hb);
-    uint8_t ctype_in, ctype_out;
-    container_t *flipped_container = NULL;
-    if (i >= 0) {
-        container_t *container_to_flip =
-            ra_get_container_at_index(x1_arr, (uint16_t)i, &ctype_in);
-        flipped_container =
-            container_inot(container_to_flip, ctype_in, &ctype_out);
-
-        if (container_nonzero_cardinality(flipped_container, ctype_out)) {
-            ra_set_container_at_index(x1_arr, i, flipped_container, ctype_out);
-        } else {
-            container_free(flipped_container, ctype_out);
-            ra_remove_at_index(x1_arr, i);
-        }
-
-    } else {
-        flipped_container = container_range_of_ones(0U, 0x10000U, &ctype_out);
-        ra_insert_new_key_value_at(x1_arr, -i - 1, hb, flipped_container,
-                                   ctype_out);
-    }
-}
-
 roaring_bitmap_t *roaring_bitmap_flip(const roaring_bitmap_t *x1,
                                       uint64_t range_start,
                                       uint64_t range_end) {
-    if (range_start >= range_end || range_start > (uint64_t)UINT32_MAX + 1) {
+    if (range_end > (uint64_t)UINT32_MAX + 1) {
+        range_end = (uint64_t)UINT32_MAX + 1;
+    }
+    if (range_start >= range_end) {
         return roaring_bitmap_copy(x1);
     }
     return roaring_bitmap_flip_closed(x1, (uint32_t)range_start,
@@ -28811,51 +32294,52 @@ roaring_bitmap_t *roaring_bitmap_flip_closed(const roaring_bitmap_t *x1,
     roaring_bitmap_t *ans = roaring_bitmap_create();
     roaring_bitmap_set_copy_on_write(ans, is_cow(x1));
 
-    uint16_t hb_start = (uint16_t)(range_start >> 16);
-    const uint16_t lb_start = (uint16_t)range_start;  // & 0xFFFF;
-    uint16_t hb_end = (uint16_t)(range_end >> 16);
-    const uint16_t lb_end = (uint16_t)range_end;  // & 0xFFFF;
+    const roaring_array_t *x1_arr = &x1->high_low_container;
+    roaring_array_t *ans_arr = &ans->high_low_container;
+    const uint32_t hb_start = range_start >> 16;
+    const uint32_t hb_end = range_end >> 16;
 
-    ra_append_copies_until(&ans->high_low_container, &x1->high_low_container,
-                           hb_start, is_cow(x1));
-    if (hb_start == hb_end) {
-        insert_flipped_container(&ans->high_low_container,
-                                 &x1->high_low_container, hb_start, lb_start,
-                                 lb_end);
-    } else {
-        // start and end containers are distinct
-        if (lb_start > 0) {
-            // handle first (partial) container
-            insert_flipped_container(&ans->high_low_container,
-                                     &x1->high_low_container, hb_start,
-                                     lb_start, 0xFFFF);
-            ++hb_start;  // for the full containers.  Can't wrap.
+    ra_append_copies_until(ans_arr, x1_arr, (uint16_t)hb_start, is_cow(x1));
+    // We visit the keys of the range and the containers of x1 together, in
+    // order, appending the flipped containers to ans. Index i is that of the
+    // first container of x1 not visited yet.
+    int32_t i = ans_arr->size;
+    for (uint32_t hb = hb_start; hb <= hb_end; ++hb) {
+        const uint32_t lb_start = hb == hb_start ? (range_start & 0xFFFF) : 0;
+        const uint32_t lb_end = hb == hb_end ? (range_end & 0xFFFF) : 0xFFFF;
+        uint8_t ctype_out;
+        container_t *flipped;
+        if (i < x1_arr->size && x1_arr->keys[i] == hb) {
+            const container_t *c = x1_arr->containers[i];
+            const uint8_t ctype_in = x1_arr->typecodes[i];
+            ++i;
+            if (lb_start == 0 && lb_end == 0xFFFF) {
+                // A full container flips to nothing.
+                if (container_is_full(c, ctype_in)) continue;
+                flipped = container_not(c, ctype_in, &ctype_out);
+            } else {
+                flipped = container_not_range(c, ctype_in, lb_start, lb_end + 1,
+                                              &ctype_out);
+            }
+            if (!container_nonzero_cardinality(flipped, ctype_out)) {
+                container_free(flipped, ctype_out);
+                continue;
+            }
+        } else {
+            flipped = container_range_of_ones(lb_start, lb_end + 1, &ctype_out);
         }
-
-        if (lb_end != 0xFFFF) --hb_end;  // later we'll handle the partial block
-
-        for (uint32_t hb = hb_start; hb <= hb_end; ++hb) {
-            insert_fully_flipped_container(&ans->high_low_container,
-                                           &x1->high_low_container,
-                                           (uint16_t)hb);
-        }
-
-        // handle a partial final container
-        if (lb_end != 0xFFFF) {
-            insert_flipped_container(&ans->high_low_container,
-                                     &x1->high_low_container, hb_end + 1, 0,
-                                     lb_end);
-            ++hb_end;
-        }
+        ra_append(ans_arr, (uint16_t)hb, flipped, ctype_out);
     }
-    ra_append_copies_after(&ans->high_low_container, &x1->high_low_container,
-                           hb_end, is_cow(x1));
+    ra_append_copy_range(ans_arr, x1_arr, i, x1_arr->size, is_cow(x1));
     return ans;
 }
 
 void roaring_bitmap_flip_inplace(roaring_bitmap_t *x1, uint64_t range_start,
                                  uint64_t range_end) {
-    if (range_start >= range_end || range_start > (uint64_t)UINT32_MAX + 1) {
+    if (range_end > (uint64_t)UINT32_MAX + 1) {
+        range_end = (uint64_t)UINT32_MAX + 1;
+    }
+    if (range_start >= range_end) {
         return;
     }
     roaring_bitmap_flip_inplace_closed(x1, (uint32_t)range_start,
@@ -28868,36 +32352,47 @@ void roaring_bitmap_flip_inplace_closed(roaring_bitmap_t *x1,
     if (range_start > range_end) {
         return;  // empty range
     }
+    roaring_array_t *ra = &x1->high_low_container;
+    const uint32_t hb_start = range_start >> 16;
+    const uint32_t hb_end = range_end >> 16;
 
-    uint16_t hb_start = (uint16_t)(range_start >> 16);
-    const uint16_t lb_start = (uint16_t)range_start;
-    uint16_t hb_end = (uint16_t)(range_end >> 16);
-    const uint16_t lb_end = (uint16_t)range_end;
+    // Inserting or removing one key at a time would shift the rest of the
+    // directory each time. Instead, open a gap at dst for all the missing keys
+    // at once, and close what is left of it at the end. Containers are read at
+    // src and written at dst, and dst cannot overtake src.
+    int32_t dst = ra_advance_until(ra, (uint16_t)hb_start, -1);
+    int32_t last = ra_advance_until(ra, (uint16_t)hb_end, dst - 1);
+    if (last < ra->size && ra->keys[last] == hb_end) ++last;
+    const int32_t missing = (int32_t)(hb_end - hb_start + 1) - (last - dst);
+    if (missing > 0) ra_shift_tail(ra, ra->size - dst, missing);
+    int32_t src = dst + missing;
+    last += missing;
 
-    if (hb_start == hb_end) {
-        inplace_flip_container(&x1->high_low_container, hb_start, lb_start,
-                               lb_end);
-    } else {
-        // start and end containers are distinct
-        if (lb_start > 0) {
-            // handle first (partial) container
-            inplace_flip_container(&x1->high_low_container, hb_start, lb_start,
-                                   0xFFFF);
-            ++hb_start;  // for the full containers.  Can't wrap.
+    for (uint32_t hb = hb_start; hb <= hb_end; ++hb) {
+        const uint32_t lb_start = (hb == hb_start) ? (range_start & 0xFFFF) : 0;
+        const uint32_t lb_end =
+            (hb == hb_end) ? (range_end & 0xFFFF) + 1 : 0x10000;
+        uint8_t type;
+        container_t *c;
+        if (src < last && ra->keys[src] == hb) {
+            // if a new container is created, the old one is freed
+            c = (lb_start == 0 && lb_end == 0x10000)
+                    ? container_inot(ra->containers[src], ra->typecodes[src],
+                                     &type)
+                    : container_inot_range(ra->containers[src],
+                                           ra->typecodes[src], lb_start, lb_end,
+                                           &type);
+            ++src;
+            if (!container_nonzero_cardinality(c, type)) {
+                container_free(c, type);
+                continue;
+            }
+        } else {
+            c = container_range_of_ones(lb_start, lb_end, &type);
         }
-
-        if (lb_end != 0xFFFF) --hb_end;
-
-        for (uint32_t hb = hb_start; hb <= hb_end; ++hb) {
-            inplace_fully_flip_container(&x1->high_low_container, (uint16_t)hb);
-        }
-        // handle a partial final container
-        if (lb_end != 0xFFFF) {
-            inplace_flip_container(&x1->high_low_container, hb_end + 1, 0,
-                                   lb_end);
-            ++hb_end;
-        }
+        ra_replace_key_and_container_at_index(ra, dst++, (uint16_t)hb, c, type);
     }
+    if (dst < src) ra_shift_tail(ra, ra->size - src, dst - src);
 }
 
 static void offset_append_with_merge(roaring_array_t *ra, int k, container_t *c,
@@ -29105,6 +32600,7 @@ roaring_bitmap_t *roaring_bitmap_lazy_or(const roaring_bitmap_t *x1,
 void roaring_bitmap_lazy_or_inplace(roaring_bitmap_t *x1,
                                     const roaring_bitmap_t *x2,
                                     const bool bitsetconversion) {
+    if (x1 == x2) return;
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -29124,29 +32620,10 @@ void roaring_bitmap_lazy_or_inplace(roaring_bitmap_t *x1,
             container_t *c1 = ra_get_container_at_index(&x1->high_low_container,
                                                         (uint16_t)pos1, &type1);
             if (!container_is_full(c1, type1)) {
-                if ((bitsetconversion == false) ||
-                    (get_container_type(c1, type1) == BITSET_CONTAINER_TYPE)) {
-                    c1 = get_writable_copy_if_shared(c1, &type1);
-                } else {
-                    // convert to bitset
-                    container_t *old_c1 = c1;
-                    uint8_t old_type1 = type1;
-                    c1 = container_mutable_unwrap_shared(c1, &type1);
-                    c1 = container_to_bitset(c1, type1);
-                    container_free(old_c1, old_type1);
-                    type1 = BITSET_CONTAINER_TYPE;
-                }
-
                 container_t *c2 = ra_get_container_at_index(
                     &x2->high_low_container, (uint16_t)pos2, &type2);
-                container_t *c =
-                    container_lazy_ior(c1, type1, c2, type2, &result_type);
-
-                if (c != c1) {  // in this instance a new container was created,
-                                // and we need to free the old one
-                    container_free(c1, type1);
-                }
-
+                container_t *c = roaring_lazy_ior_pair(
+                    c1, type1, c2, type2, bitsetconversion, &result_type);
                 ra_set_container_at_index(&x1->high_low_container, pos1, c,
                                           result_type);
             }
@@ -29158,26 +32635,16 @@ void roaring_bitmap_lazy_or_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
-                                                        (uint16_t)pos2, &type2);
-            // container_t *c2_clone = container_clone(c2, type2);
-            c2 = get_copy_of_container(c2, &type2, is_cow(x2));
-            if (is_cow(x2)) {
-                ra_set_container_at_index(&x2->high_low_container, pos2, c2,
-                                          type2);
-            }
-            ra_insert_new_key_value_at(&x1->high_low_container, pos1, s2, c2,
-                                       type2);
-            pos1++;
-            length1++;
-            pos2++;
-            if (pos2 == length2) break;
-            s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       bitsetconversion
+                                           ? ROARING_MERGE_LAZY_OR_BITSET
+                                           : ROARING_MERGE_LAZY_OR);
+            return;
         }
     }
     if (pos1 == length1) {
@@ -29267,7 +32734,11 @@ roaring_bitmap_t *roaring_bitmap_lazy_xor(const roaring_bitmap_t *x1,
 
 void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *x1,
                                      const roaring_bitmap_t *x2) {
-    assert(x1 != x2);
+    if (x1 == x2) {  // empty, keeping the capacity
+        ra_clear_containers(&x1->high_low_container);
+        x1->high_low_container.size = 0;
+        return;
+    }
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -29289,28 +32760,17 @@ void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *x1,
             container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
                                                         (uint16_t)pos2, &type2);
 
-            // We do the computation "in place" only when c1 is not a shared
-            // container. Rationale: using a shared container safely with in
-            // place computation would require making a copy and then doing the
-            // computation in place which is likely less efficient than avoiding
-            // in place entirely and always generating a new container.
-
-            container_t *c;
-            if (type1 == SHARED_CONTAINER_TYPE) {
-                c = container_lazy_xor(c1, type1, c2, type2, &result_type);
-                shared_container_free(CAST_shared(c1));  // release
-            } else {
-                c = container_lazy_ixor(c1, type1, c2, type2, &result_type);
-            }
-
+            container_t *c =
+                roaring_lazy_ixor_pair(c1, type1, c2, type2, &result_type);
             if (container_nonzero_cardinality(c, result_type)) {
                 ra_set_container_at_index(&x1->high_low_container, pos1, c,
                                           result_type);
                 ++pos1;
             } else {
                 container_free(c, result_type);
-                ra_remove_at_index(&x1->high_low_container, pos1);
-                --length1;
+                roaring_inplace_merge_bulk(x1, x2, pos1, pos1 + 1, pos2 + 1,
+                                           ROARING_MERGE_LAZY_XOR);
+                return;
             }
             ++pos2;
             if (pos1 == length1) break;
@@ -29319,26 +32779,14 @@ void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
-                                                        (uint16_t)pos2, &type2);
-            // container_t *c2_clone = container_clone(c2, type2);
-            c2 = get_copy_of_container(c2, &type2, is_cow(x2));
-            if (is_cow(x2)) {
-                ra_set_container_at_index(&x2->high_low_container, pos2, c2,
-                                          type2);
-            }
-            ra_insert_new_key_value_at(&x1->high_low_container, pos1, s2, c2,
-                                       type2);
-            pos1++;
-            length1++;
-            pos2++;
-            if (pos2 == length2) break;
-            s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       ROARING_MERGE_LAZY_XOR);
+            return;
         }
     }
     if (pos1 == length1) {
@@ -29409,6 +32857,10 @@ void roaring_bitmap_rank_many(const roaring_bitmap_t *bm, const uint32_t *begin,
             iter++;
         }
     }
+    while (iter != end) {  // must have N outputs for N inputs...
+        *(ans++) = size;   // ...everything left is beyond all containers
+        iter++;
+    }
 }
 
 /**
@@ -29474,26 +32926,24 @@ uint32_t roaring_bitmap_maximum(const roaring_bitmap_t *bm) {
 
 bool roaring_bitmap_select(const roaring_bitmap_t *bm, uint32_t rank,
                            uint32_t *element) {
-    container_t *container;
-    uint8_t typecode;
-    uint16_t key;
+    const roaring_array_t *ra = &bm->high_low_container;
     uint32_t start_rank = 0;
-    int i = 0;
-    bool valid = false;
-    while (!valid && i < bm->high_low_container.size) {
-        container = bm->high_low_container.containers[i];
-        typecode = bm->high_low_container.typecodes[i];
-        valid =
-            container_select(container, typecode, &start_rank, rank, element);
-        i++;
+    for (int32_t i = 0; i < ra->size; i++) {
+        uint8_t typecode = ra->typecodes[i];
+        const container_t *c =
+            container_unwrap_shared(ra->containers[i], &typecode);
+        uint32_t card = (uint32_t)container_get_cardinality(c, typecode);
+        if (rank - start_rank < card) {  // rank >= start_rank always holds
+            if (!container_select(c, typecode, &start_rank, rank, element)) {
+                return false;
+            }
+            // w/o cast, key promotes signed
+            *element |= (((uint32_t)ra->keys[i]) << 16);
+            return true;
+        }
+        start_rank += card;
     }
-
-    if (valid) {
-        key = bm->high_low_container.keys[i - 1];
-        *element |= (((uint32_t)key) << 16);  // w/o cast, key promotes signed
-        return true;
-    } else
-        return false;
+    return false;
 }
 
 bool roaring_bitmap_intersect(const roaring_bitmap_t *x1,
@@ -29529,8 +32979,11 @@ bool roaring_bitmap_intersect(const roaring_bitmap_t *x1,
 
 bool roaring_bitmap_intersect_with_range(const roaring_bitmap_t *bm, uint64_t x,
                                          uint64_t y) {
+    if (y > (uint64_t)UINT32_MAX + 1) {
+        y = (uint64_t)UINT32_MAX + 1;
+    }
     if (x >= y) {
-        // Empty range.
+        // Empty range (or range entirely beyond UINT32_MAX).
         return false;
     }
     roaring_uint32_iterator_t it;
@@ -29613,7 +33066,10 @@ uint64_t roaring_bitmap_xor_cardinality(const roaring_bitmap_t *x1,
  */
 bool roaring_bitmap_contains_range(const roaring_bitmap_t *r,
                                    uint64_t range_start, uint64_t range_end) {
-    if (range_start >= range_end || range_start > (uint64_t)UINT32_MAX + 1) {
+    if (range_end > (uint64_t)UINT32_MAX + 1) {
+        range_end = (uint64_t)UINT32_MAX + 1;
+    }
+    if (range_start >= range_end) {
         return true;
     }
     return roaring_bitmap_contains_range_closed(r, (uint32_t)range_start,
@@ -29709,19 +33165,21 @@ size_t roaring_bitmap_frozen_size_in_bytes(const roaring_bitmap_t *rb) {
     const roaring_array_t *ra = &rb->high_low_container;
     size_t num_bytes = 0;
     for (int32_t i = 0; i < ra->size; i++) {
-        switch (ra->typecodes[i]) {
+        uint8_t typecode = ra->typecodes[i];
+        const container_t *c =
+            container_unwrap_shared(ra->containers[i], &typecode);
+        switch (typecode) {
             case BITSET_CONTAINER_TYPE: {
                 num_bytes += BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
                 break;
             }
             case RUN_CONTAINER_TYPE: {
-                const run_container_t *rc = const_CAST_run(ra->containers[i]);
+                const run_container_t *rc = const_CAST_run(c);
                 num_bytes += rc->n_runs * sizeof(rle16_t);
                 break;
             }
             case ARRAY_CONTAINER_TYPE: {
-                const array_container_t *ac =
-                    const_CAST_array(ra->containers[i]);
+                const array_container_t *ac = const_CAST_array(c);
                 num_bytes += ac->cardinality * sizeof(uint16_t);
                 break;
             }
@@ -29752,20 +33210,22 @@ void roaring_bitmap_frozen_serialize(const roaring_bitmap_t *rb, char *buf) {
     size_t run_zone_size = 0;
     size_t array_zone_size = 0;
     for (int32_t i = 0; i < ra->size; i++) {
-        switch (ra->typecodes[i]) {
+        uint8_t typecode = ra->typecodes[i];
+        const container_t *c =
+            container_unwrap_shared(ra->containers[i], &typecode);
+        switch (typecode) {
             case BITSET_CONTAINER_TYPE: {
                 bitset_zone_size +=
                     BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
                 break;
             }
             case RUN_CONTAINER_TYPE: {
-                const run_container_t *rc = const_CAST_run(ra->containers[i]);
+                const run_container_t *rc = const_CAST_run(c);
                 run_zone_size += rc->n_runs * sizeof(rle16_t);
                 break;
             }
             case ARRAY_CONTAINER_TYPE: {
-                const array_container_t *ac =
-                    const_CAST_array(ra->containers[i]);
+                const array_container_t *ac = const_CAST_array(c);
                 array_zone_size += ac->cardinality * sizeof(uint16_t);
                 break;
             }
@@ -29784,10 +33244,12 @@ void roaring_bitmap_frozen_serialize(const roaring_bitmap_t *rb, char *buf) {
 
     for (int32_t i = 0; i < ra->size; i++) {
         uint16_t count;
-        switch (ra->typecodes[i]) {
+        uint8_t typecode = ra->typecodes[i];
+        const container_t *c =
+            container_unwrap_shared(ra->containers[i], &typecode);
+        switch (typecode) {
             case BITSET_CONTAINER_TYPE: {
-                const bitset_container_t *bc =
-                    const_CAST_bitset(ra->containers[i]);
+                const bitset_container_t *bc = const_CAST_bitset(c);
                 memcpy(bitset_zone, bc->words,
                        BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t));
                 bitset_zone += BITSET_CONTAINER_SIZE_IN_WORDS;
@@ -29801,7 +33263,7 @@ void roaring_bitmap_frozen_serialize(const roaring_bitmap_t *rb, char *buf) {
                 break;
             }
             case RUN_CONTAINER_TYPE: {
-                const run_container_t *rc = const_CAST_run(ra->containers[i]);
+                const run_container_t *rc = const_CAST_run(c);
                 size_t num_bytes = rc->n_runs * sizeof(rle16_t);
                 memcpy(run_zone, rc->runs, num_bytes);
                 run_zone += rc->n_runs;
@@ -29809,8 +33271,7 @@ void roaring_bitmap_frozen_serialize(const roaring_bitmap_t *rb, char *buf) {
                 break;
             }
             case ARRAY_CONTAINER_TYPE: {
-                const array_container_t *ac =
-                    const_CAST_array(ra->containers[i]);
+                const array_container_t *ac = const_CAST_array(c);
                 size_t num_bytes = ac->cardinality * sizeof(uint16_t);
                 memcpy(array_zone, ac->array, num_bytes);
                 array_zone += ac->cardinality;
@@ -29821,9 +33282,11 @@ void roaring_bitmap_frozen_serialize(const roaring_bitmap_t *rb, char *buf) {
                 roaring_unreachable;
         }
         memcpy(&count_zone[i], &count, 2);
+        typecode_zone[i] = typecode;
     }
-    memcpy(key_zone, ra->keys, ra->size * sizeof(uint16_t));
-    memcpy(typecode_zone, ra->typecodes, ra->size * sizeof(uint8_t));
+    if (ra->size > 0) {  // ra->keys is NULL when the bitmap is empty
+        memcpy(key_zone, ra->keys, ra->size * sizeof(uint16_t));
+    }
     uint32_t header = ((uint32_t)ra->size << 15) | FROZEN_COOKIE;
     memcpy(header_zone, &header, 4);
 }
@@ -29844,6 +33307,10 @@ const roaring_bitmap_t *roaring_bitmap_frozen_view(const char *buf,
         return NULL;
     }
     int32_t num_containers = (header >> 15);
+    if (num_containers > (1 << 16)) {
+        // there are at most 65536 distinct 16-bit keys
+        return NULL;
+    }
 
     // typecodes, counts and keys
     if (length < 4 + (size_t)num_containers * (1 + 2 + 2)) {
@@ -29948,7 +33415,7 @@ const roaring_bitmap_t *roaring_bitmap_frozen_view(const char *buf,
                 break;
             }
             default:
-                roaring_free(arena);
+                roaring_free(rb);
                 return NULL;
         }
     }
@@ -29958,6 +33425,15 @@ const roaring_bitmap_t *roaring_bitmap_frozen_view(const char *buf,
 
 CROARING_ALLOW_UNALIGNED
 roaring_bitmap_t *roaring_bitmap_portable_deserialize_frozen(const char *buf) {
+#if CROARING_IS_BIG_ENDIAN
+    // The portable format is little-endian on every host, and this function
+    // uses the container payloads where they sit rather than converting them.
+    // There is therefore no correct in-place view of them here: refuse rather
+    // than hand back a bitmap that silently reads byte-swapped values. Use
+    // roaring_bitmap_portable_deserialize_safe(), which converts as it copies.
+    (void)buf;
+    return NULL;
+#else
     char *start_of_buf = (char *)buf;
     uint32_t cookie;
     int32_t num_containers;
@@ -30019,12 +33495,15 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize_frozen(const char *buf) {
         }
     }
 
+    size_t container_size = 0;
+    container_size += num_bitset_containers * sizeof(bitset_container_t);
+    container_size += num_run_containers * sizeof(run_container_t);
+    container_size += num_array_containers * sizeof(array_container_t);
+
     size_t alloc_size = 0;
     alloc_size += sizeof(roaring_bitmap_t);
     alloc_size += num_containers * sizeof(container_t *);
-    alloc_size += num_bitset_containers * sizeof(bitset_container_t);
-    alloc_size += num_run_containers * sizeof(run_container_t);
-    alloc_size += num_array_containers * sizeof(array_container_t);
+    alloc_size += container_size;
     alloc_size += num_containers * sizeof(uint16_t);  // keys
     alloc_size += num_containers * sizeof(uint8_t);   // typecodes
 
@@ -30042,10 +33521,10 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize_frozen(const char *buf) {
     rb->high_low_container.containers = (container_t **)arena_alloc(
         &arena, sizeof(container_t *) * num_containers);
 
-    uint16_t *keys =
-        (uint16_t *)arena_alloc(&arena, num_containers * sizeof(uint16_t));
-    uint8_t *typecodes =
-        (uint8_t *)arena_alloc(&arena, num_containers * sizeof(uint8_t));
+    // The keys and typecodes go after the containers, which are allocated in
+    // the loop below: placed before them, they would misalign the containers.
+    uint16_t *keys = (uint16_t *)(arena + container_size);
+    uint8_t *typecodes = (uint8_t *)(keys + num_containers);
 
     rb->high_low_container.keys = keys;
     rb->high_low_container.typecodes = typecodes;
@@ -30063,7 +33542,7 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize_frozen(const char *buf) {
             }
         }
 
-        keys[i] = descriptive_headers[2 * i];
+        memcpy(&keys[i], descriptive_headers + 2 * i, sizeof(uint16_t));
 
         if (isbitmap) {
             typecodes[i] = BITSET_CONTAINER_TYPE;
@@ -30114,6 +33593,255 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize_frozen(const char *buf) {
     }
 
     return rb;
+#endif
+}
+
+/**
+ * Validated read-only view of a serialized bitmap (portable format),
+ * for the roaring_bitmap_portable_*_inplace functions. Returns NULL
+ * unless roaring_bitmap_portable_deserialize_safe followed by
+ * roaring_bitmap_internal_validate would succeed. Otherwise, *readbytes
+ * is set to the size of the serialized bitmap.
+ *
+ * The containers point to the buffer if
+ * CROARING_PORTABLE_READABLE_IN_PLACE is set; otherwise, they are copies.
+ * The view must be freed with roaring_bitmap_free.
+ */
+static roaring_bitmap_t *portable_validated_view(const char *buf,
+                                                 size_t maxbytes,
+                                                 size_t *readbytes) {
+    const char *reason;
+#if !CROARING_PORTABLE_READABLE_IN_PLACE
+    // The payloads must be converted, or aligned.
+    roaring_bitmap_t *r =
+        roaring_bitmap_portable_deserialize_safe(buf, maxbytes);
+    if (r != NULL && !roaring_bitmap_internal_validate(r, &reason)) {
+        roaring_bitmap_free(r);
+        return NULL;
+    }
+    *readbytes = roaring_bitmap_portable_deserialize_size(buf, maxbytes);
+    return r;
+#else
+    const char *const start = buf;
+    size_t remaining = maxbytes;
+
+    uint32_t cookie;
+    if (remaining < sizeof(cookie)) return NULL;
+    memcpy(&cookie, buf, sizeof(cookie));
+    buf += sizeof(cookie);
+    remaining -= sizeof(cookie);
+
+    uint32_t size;
+    const uint8_t *run_flags = NULL;
+    if (cookie == SERIAL_COOKIE_NO_RUNCONTAINER) {
+        if (remaining < sizeof(size)) return NULL;
+        memcpy(&size, buf, sizeof(size));
+        buf += sizeof(size);
+        remaining -= sizeof(size);
+        if (size > (1 << 16)) return NULL;
+    } else if ((cookie & 0xFFFF) == SERIAL_COOKIE) {
+        size = (cookie >> 16) + 1;
+        const size_t flags_size = (size + 7) / 8;
+        if (remaining < flags_size) return NULL;
+        run_flags = (const uint8_t *)buf;
+        buf += flags_size;
+        remaining -= flags_size;
+    } else {
+        return NULL;
+    }
+
+    // Keys and cardinalities, followed by the offsets, if any. We do not trust
+    // the offsets: like roaring_bitmap_portable_deserialize_safe, we ignore
+    // them and read the containers one after the other.
+    const char *const headers = buf;
+    size_t headers_size = size * 2 * sizeof(uint16_t);
+    if (run_flags == NULL || size >= NO_OFFSET_THRESHOLD) {
+        headers_size += size * sizeof(uint32_t);
+    }
+    if (remaining < headers_size) return NULL;
+    buf += headers_size;
+    remaining -= headers_size;
+
+    // A single allocation, by decreasing alignment. The size of the buffer
+    // bounds the number of containers, and so the size of the allocation.
+    typedef union {
+        bitset_container_t bitset;
+        array_container_t array;
+        run_container_t run;
+    } any_container_t;
+    char *arena = (char *)roaring_malloc(
+        sizeof(roaring_bitmap_t) +
+        size * (sizeof(any_container_t) + sizeof(container_t *) +
+                sizeof(uint16_t) + sizeof(uint8_t)));
+    if (arena == NULL) return NULL;
+    roaring_bitmap_t *r =
+        (roaring_bitmap_t *)arena_alloc(&arena, sizeof(roaring_bitmap_t));
+    any_container_t *views =
+        (any_container_t *)arena_alloc(&arena, size * sizeof(any_container_t));
+    roaring_array_t *ra = &r->high_low_container;
+    ra->flags = ROARING_FLAG_FROZEN;
+    ra->size = (int32_t)size;
+    ra->allocation_size = (int32_t)size;
+    ra->containers =
+        (container_t **)arena_alloc(&arena, size * sizeof(container_t *));
+    ra->keys = (uint16_t *)arena_alloc(&arena, size * sizeof(uint16_t));
+    ra->typecodes = (uint8_t *)arena_alloc(&arena, size * sizeof(uint8_t));
+
+    int32_t previous_key = -1;
+    for (uint32_t i = 0; i < size; i++) {
+        uint16_t header[2];  // key, cardinality - 1
+        memcpy(header, headers + i * sizeof(header), sizeof(header));
+        if (header[0] <= previous_key) goto invalid;
+        previous_key = header[0];
+        const int32_t cardinality = header[1] + 1;
+
+        any_container_t *c = &views[i];
+        size_t payload;
+        uint8_t type;
+        if (run_flags != NULL && (run_flags[i / 8] & (1 << (i % 8))) != 0) {
+            uint16_t n_runs;
+            if (remaining < sizeof(n_runs)) goto invalid;
+            memcpy(&n_runs, buf, sizeof(n_runs));
+            buf += sizeof(n_runs);
+            remaining -= sizeof(n_runs);
+            type = RUN_CONTAINER_TYPE;
+            payload = n_runs * sizeof(rle16_t);
+            c->run.n_runs = n_runs;
+            c->run.capacity = n_runs;
+            c->run.runs = (rle16_t *)buf;
+        } else if (cardinality > DEFAULT_MAX_SIZE) {
+            type = BITSET_CONTAINER_TYPE;
+            payload = BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
+            c->bitset.cardinality = cardinality;
+            c->bitset.words = (uint64_t *)buf;
+        } else {
+            type = ARRAY_CONTAINER_TYPE;
+            payload = cardinality * sizeof(uint16_t);
+            c->array.cardinality = cardinality;
+            c->array.capacity = cardinality;
+            c->array.array = (uint16_t *)buf;
+        }
+        if (remaining < payload) goto invalid;
+        buf += payload;
+        remaining -= payload;
+        if (!container_internal_validate((container_t *)c, type, &reason)) {
+            goto invalid;
+        }
+        ra->keys[i] = header[0];
+        ra->typecodes[i] = type;
+        ra->containers[i] = (container_t *)c;
+    }
+    *readbytes = (size_t)(buf - start);
+    return r;
+
+invalid:
+    roaring_free(r);
+    return NULL;
+#endif
+}
+
+static size_t portable_inplace(roaring_bitmap_t *r, const char *buf,
+                               size_t maxbytes,
+                               void (*op)(roaring_bitmap_t *,
+                                          const roaring_bitmap_t *)) {
+    size_t readbytes;
+    roaring_bitmap_t *view = portable_validated_view(buf, maxbytes, &readbytes);
+    if (view == NULL) return 0;
+    // If r is empty, op may replace its copy-on-write flag by the one of view.
+    const bool cow = is_cow(r);
+    op(r, view);
+    roaring_bitmap_set_copy_on_write(r, cow);
+    roaring_bitmap_free(view);
+    return readbytes;
+}
+
+size_t roaring_bitmap_portable_or_inplace(roaring_bitmap_t *r, const char *buf,
+                                          size_t maxbytes) {
+    return portable_inplace(r, buf, maxbytes, roaring_bitmap_or_inplace);
+}
+
+size_t roaring_bitmap_portable_and_inplace(roaring_bitmap_t *r, const char *buf,
+                                           size_t maxbytes) {
+    return portable_inplace(r, buf, maxbytes, roaring_bitmap_and_inplace);
+}
+
+size_t roaring_bitmap_portable_andnot_inplace(roaring_bitmap_t *r,
+                                              const char *buf,
+                                              size_t maxbytes) {
+    return portable_inplace(r, buf, maxbytes, roaring_bitmap_andnot_inplace);
+}
+
+size_t roaring_bitmap_portable_xor_inplace(roaring_bitmap_t *r, const char *buf,
+                                           size_t maxbytes) {
+    return portable_inplace(r, buf, maxbytes, roaring_bitmap_xor_inplace);
+}
+
+void roaring_bitmap_word_range_to_bitset(const roaring_bitmap_t *r,
+                                         uint32_t first_word, uint32_t n_words,
+                                         uint64_t *words) {
+    memset(words, 0, (size_t)n_words * sizeof(uint64_t));
+    if (n_words == 0) return;
+    assert((uint64_t)first_word + n_words <= (UINT64_C(1) << 26));
+    const uint64_t begin = (uint64_t)first_word * 64;
+    const uint64_t end = begin + (uint64_t)n_words * 64;  // excluded
+    const roaring_array_t *ra = &r->high_low_container;
+    int32_t i = ra_get_index(ra, (uint16_t)(begin >> 16));
+    if (i < 0) i = -i - 1;
+    for (; i < ra->size; ++i) {
+        const uint64_t chunk = (uint64_t)ra->keys[i] << 16;
+        if (chunk >= end) break;
+        // The window covers the words [lo, hi) of the container, which go
+        // to out[0, hi - lo).
+        const uint32_t lo =
+            chunk < begin ? (uint32_t)((begin - chunk) / 64) : 0;
+        const uint32_t hi =
+            chunk + 65536 > end ? (uint32_t)((end - chunk) / 64) : 1024;
+        uint64_t *out = words + (chunk / 64 + lo - first_word);
+        const uint32_t vlo = lo * 64, vhi = hi * 64;  // values [vlo, vhi)
+        uint8_t type = ra->typecodes[i];
+        const container_t *c =
+            container_unwrap_shared(ra->containers[i], &type);
+        switch (type) {
+            case BITSET_CONTAINER_TYPE:
+                memcpy(out, const_CAST_bitset(c)->words + lo,
+                       (size_t)(hi - lo) * sizeof(uint64_t));
+                break;
+            case ARRAY_CONTAINER_TYPE: {
+                const array_container_t *src = const_CAST_array(c);
+                int32_t k = 0;
+                if (vlo > 0) {
+                    k = binarySearch(src->array, src->cardinality,
+                                     (uint16_t)vlo);
+                    if (k < 0) k = -k - 1;
+                }
+                for (; k < src->cardinality && src->array[k] < vhi; ++k) {
+                    const uint32_t v = src->array[k] - vlo;
+                    out[v / 64] |= UINT64_C(1) << (v % 64);
+                }
+            } break;
+            case RUN_CONTAINER_TYPE: {
+                const run_container_t *src = const_CAST_run(c);
+                int32_t k = 0;
+                if (vlo > 0) {
+                    // The last run starting at or before vlo may reach it.
+                    k = interleavedBinarySearch(src->runs, src->n_runs,
+                                                (uint16_t)vlo);
+                    if (k < 0) k = -k - 2;
+                    if (k < 0) k = 0;
+                }
+                for (; k < src->n_runs && src->runs[k].value < vhi; ++k) {
+                    uint32_t s = src->runs[k].value;
+                    uint32_t e = s + src->runs[k].length + 1;  // excluded
+                    if (e <= vlo) continue;
+                    if (s < vlo) s = vlo;
+                    if (e > vhi) e = vhi;
+                    bitset_set_range(out, s - vlo, e - vlo);
+                }
+            } break;
+            default:
+                roaring_unreachable;
+        }
+    }
 }
 
 bool roaring_bitmap_to_bitset(const roaring_bitmap_t *r, bitset_t *bitset) {
@@ -30156,6 +33884,79 @@ bool roaring_bitmap_to_bitset(const roaring_bitmap_t *r, bitset_t *bitset) {
         }
     }
     return true;
+}
+
+// Creates the container holding the values of a non-empty chunk of
+// BITSET_CONTAINER_SIZE_IN_WORDS words. Returns NULL if an allocation fails.
+static container_t *container_from_words(const uint64_t *words,
+                                         int32_t cardinality,
+                                         uint8_t *typecode) {
+    if (cardinality == (1 << 16)) {
+        *typecode = RUN_CONTAINER_TYPE;
+        return run_container_create_range(0, 1 << 16);
+    }
+    if (cardinality <= DEFAULT_MAX_SIZE) {
+        // A read-only view, so that we do not copy the words.
+        bitset_container_t view;
+        view.cardinality = cardinality;
+        view.words = (uint64_t *)words;
+        *typecode = ARRAY_CONTAINER_TYPE;
+        return array_container_from_bitset(&view);
+    }
+    *typecode = BITSET_CONTAINER_TYPE;
+    bitset_container_t *result = bitset_container_create_uninitialized();
+    if (result == NULL) {
+        return NULL;
+    }
+    memcpy(result->words, words,
+           BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t));
+    result->cardinality = cardinality;
+    return result;
+}
+
+roaring_bitmap_t *roaring_bitmap_from_bitset(const bitset_t *bitset) {
+    const size_t max_words = (size_t)1 << 26;  // 2^32 / 64
+    size_t n_words = bitset->arraysize;
+    for (; n_words > max_words; n_words--) {
+        if (bitset->array[n_words - 1] != 0) {
+            return NULL;  // the value does not fit in 32 bits
+        }
+    }
+    roaring_bitmap_t *answer = roaring_bitmap_create();
+    if (answer == NULL) {
+        return NULL;
+    }
+    roaring_array_t *ra = &answer->high_low_container;
+    uint64_t last_chunk[BITSET_CONTAINER_SIZE_IN_WORDS];
+    for (size_t pos = 0; pos < n_words; pos += BITSET_CONTAINER_SIZE_IN_WORDS) {
+        const uint64_t *words = bitset->array + pos;
+        if (n_words - pos < BITSET_CONTAINER_SIZE_IN_WORDS) {
+            // The last chunk is incomplete: pad it with zeros.
+            memset(last_chunk, 0, sizeof(last_chunk));
+            memcpy(last_chunk, words, (n_words - pos) * sizeof(uint64_t));
+            words = last_chunk;
+        }
+        bitset_container_t view;
+        view.cardinality = BITSET_UNKNOWN_CARDINALITY;
+        view.words = (uint64_t *)words;
+        const int32_t cardinality = bitset_container_compute_cardinality(&view);
+        if (cardinality == 0) {
+            continue;
+        }
+        uint8_t typecode;
+        // ra_append does not report allocation failures: make room first.
+        container_t *c =
+            extend_array(ra, 1)
+                ? container_from_words(words, cardinality, &typecode)
+                : NULL;
+        if (c == NULL) {
+            roaring_bitmap_free(answer);
+            return NULL;
+        }
+        ra_append(ra, (uint16_t)(pos / BITSET_CONTAINER_SIZE_IN_WORDS), c,
+                  typecode);
+    }
+    return answer;
 }
 
 #ifdef __cplusplus
@@ -30518,13 +34319,14 @@ bool ra_init_with_capacity(roaring_array_t *new_ra, uint32_t cap) {
 }
 
 int ra_shrink_to_fit(roaring_array_t *ra) {
-    int savings = (ra->allocation_size - ra->size) *
-                  (sizeof(uint16_t) + sizeof(container_t *) + sizeof(uint8_t));
-    if (!realloc_array(ra, ra->size)) {
+    int32_t size = ra->size;
+    int32_t allocation_size = ra->allocation_size;
+    if (allocation_size == size) return 0;  // nothing to do
+    if (!realloc_array(ra, size)) {
         return 0;
     }
-    ra->allocation_size = ra->size;
-    return savings;
+    return (allocation_size - size) *
+           (sizeof(uint16_t) + sizeof(container_t *) + sizeof(uint8_t));
 }
 
 void ra_init(roaring_array_t *new_ra) {
@@ -30860,15 +34662,21 @@ bool ra_has_run_container(const roaring_array_t *ra) {
 }
 
 uint32_t ra_portable_header_size(const roaring_array_t *ra) {
-    if (ra_has_run_container(ra)) {
-        if (ra->size <
-            NO_OFFSET_THRESHOLD) {  // for small bitmaps, we omit the offsets
-            return 4 + (ra->size + 7) / 8 + 4 * ra->size;
+    return ra_portable_header_size_from_counts(ra->size,
+                                               ra_has_run_container(ra));
+}
+
+uint32_t ra_portable_header_size_from_counts(int32_t num_containers,
+                                             bool hasrun) {
+    if (hasrun) {
+        // for small bitmaps, we omit the offsets
+        if (num_containers < NO_OFFSET_THRESHOLD) {
+            return 4 + (num_containers + 7) / 8 + 4 * num_containers;
         }
-        return 4 + (ra->size + 7) / 8 +
-               8 * ra->size;  // - 4 because we pack the size with the cookie
+        // - 4 because we pack the size with the cookie
+        return 4 + (num_containers + 7) / 8 + 8 * num_containers;
     } else {
-        return 4 + 4 + 8 * ra->size;
+        return 4 + 4 + 8 * num_containers;
     }
 }
 
@@ -30881,15 +34689,17 @@ size_t ra_portable_size_in_bytes(const roaring_array_t *ra) {
     return count;
 }
 
-// This function is endian-sensitive.
+// The portable serialization format is little-endian. On big-endian hosts we
+// byte-swap multi-byte fields before writing them to the buffer.
 size_t ra_portable_serialize(const roaring_array_t *ra, char *buf) {
     char *initbuf = buf;
     uint32_t startOffset = 0;
     bool hasrun = ra_has_run_container(ra);
     if (hasrun) {
         uint32_t cookie = SERIAL_COOKIE | ((uint32_t)(ra->size - 1) << 16);
-        memcpy(buf, &cookie, sizeof(cookie));
-        buf += sizeof(cookie);
+        uint32_t cookie_le = croaring_htole32(cookie);
+        memcpy(buf, &cookie_le, sizeof(cookie_le));
+        buf += sizeof(cookie_le);
         uint32_t s = (ra->size + 7) / 8;
         memset(buf, 0, s);
         for (int32_t i = 0; i < ra->size; ++i) {
@@ -30906,30 +34716,34 @@ size_t ra_portable_serialize(const roaring_array_t *ra, char *buf) {
         }
     } else {  // backwards compatibility
         uint32_t cookie = SERIAL_COOKIE_NO_RUNCONTAINER;
-
-        memcpy(buf, &cookie, sizeof(cookie));
-        buf += sizeof(cookie);
-        memcpy(buf, &ra->size, sizeof(ra->size));
-        buf += sizeof(ra->size);
+        uint32_t cookie_le = croaring_htole32(cookie);
+        memcpy(buf, &cookie_le, sizeof(cookie_le));
+        buf += sizeof(cookie_le);
+        uint32_t size_le = croaring_htole32((uint32_t)ra->size);
+        memcpy(buf, &size_le, sizeof(size_le));
+        buf += sizeof(size_le);
 
         startOffset = 4 + 4 + 4 * ra->size + 4 * ra->size;
     }
     for (int32_t k = 0; k < ra->size; ++k) {
-        memcpy(buf, &ra->keys[k], sizeof(ra->keys[k]));
-        buf += sizeof(ra->keys[k]);
+        uint16_t key_le = croaring_htole16(ra->keys[k]);
+        memcpy(buf, &key_le, sizeof(key_le));
+        buf += sizeof(key_le);
         // get_cardinality returns a value in [1,1<<16], subtracting one
         // we get [0,1<<16 - 1] which fits in 16 bits
         uint16_t card = (uint16_t)(container_get_cardinality(ra->containers[k],
                                                              ra->typecodes[k]) -
                                    1);
-        memcpy(buf, &card, sizeof(card));
-        buf += sizeof(card);
+        uint16_t card_le = croaring_htole16(card);
+        memcpy(buf, &card_le, sizeof(card_le));
+        buf += sizeof(card_le);
     }
     if ((!hasrun) || (ra->size >= NO_OFFSET_THRESHOLD)) {
         // writing the containers offsets
         for (int32_t k = 0; k < ra->size; k++) {
-            memcpy(buf, &startOffset, sizeof(startOffset));
-            buf += sizeof(startOffset);
+            uint32_t off_le = croaring_htole32(startOffset);
+            memcpy(buf, &off_le, sizeof(off_le));
+            buf += sizeof(off_le);
             startOffset =
                 startOffset +
                 container_size_in_bytes(ra->containers[k], ra->typecodes[k]);
@@ -30953,6 +34767,7 @@ size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
     if (bytestotal > maxbytes) return 0;
     uint32_t cookie;
     memcpy(&cookie, buf, sizeof(int32_t));
+    cookie = croaring_letoh32(cookie);
     buf += sizeof(uint32_t);
     if ((cookie & 0xFFFF) != SERIAL_COOKIE &&
         cookie != SERIAL_COOKIE_NO_RUNCONTAINER) {
@@ -30965,7 +34780,9 @@ size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
     else {
         bytestotal += sizeof(int32_t);
         if (bytestotal > maxbytes) return 0;
-        memcpy(&size, buf, sizeof(int32_t));
+        uint32_t size_le;
+        memcpy(&size_le, buf, sizeof(int32_t));
+        size = (int32_t)croaring_letoh32(size_le);
         buf += sizeof(uint32_t);
     }
     if (size > (1 << 16) || size < 0) {
@@ -30994,6 +34811,7 @@ size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
     for (int32_t k = 0; k < size; ++k) {
         uint16_t tmp;
         memcpy(&tmp, keyscards + 4 * k + 2, sizeof(tmp));
+        tmp = croaring_letoh16(tmp);
         uint32_t thiscard = tmp + 1;
         bool isbitmap = (thiscard > DEFAULT_MAX_SIZE);
         bool isrun = false;
@@ -31014,6 +34832,7 @@ size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
             if (bytestotal > maxbytes) return 0;
             uint16_t n_runs;
             memcpy(&n_runs, buf, sizeof(uint16_t));
+            n_runs = croaring_letoh16(n_runs);
             buf += sizeof(uint16_t);
             size_t containersize = n_runs * sizeof(rle16_t);
             bytestotal += containersize;
@@ -31034,7 +34853,8 @@ size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
 // cannot be found. If it returns true, readbytes is populated by how many bytes
 // were read, we have that *readbytes <= maxbytes.
 //
-// This function is endian-sensitive.
+// The portable serialization format is little-endian. On big-endian hosts we
+// byte-swap multi-byte fields after reading them from the buffer.
 bool ra_portable_deserialize(roaring_array_t *answer, const char *buf,
                              const size_t maxbytes, size_t *readbytes) {
     *readbytes = sizeof(int32_t);  // for cookie
@@ -31044,6 +34864,7 @@ bool ra_portable_deserialize(roaring_array_t *answer, const char *buf,
     }
     uint32_t cookie;
     memcpy(&cookie, buf, sizeof(int32_t));
+    cookie = croaring_letoh32(cookie);
     buf += sizeof(uint32_t);
     if ((cookie & 0xFFFF) != SERIAL_COOKIE &&
         cookie != SERIAL_COOKIE_NO_RUNCONTAINER) {
@@ -31060,7 +34881,9 @@ bool ra_portable_deserialize(roaring_array_t *answer, const char *buf,
             // Ran out of bytes while reading second part of the cookie.
             return false;
         }
-        memcpy(&size, buf, sizeof(int32_t));
+        uint32_t size_le;
+        memcpy(&size_le, buf, sizeof(int32_t));
+        size = (int32_t)croaring_letoh32(size_le);
         buf += sizeof(uint32_t);
     }
     if (size < 0) {
@@ -31102,7 +34925,7 @@ bool ra_portable_deserialize(roaring_array_t *answer, const char *buf,
     for (int32_t k = 0; k < size; ++k) {
         uint16_t tmp;
         memcpy(&tmp, keyscards + 4 * k, sizeof(tmp));
-        answer->keys[k] = tmp;
+        answer->keys[k] = croaring_letoh16(tmp);
     }
     if ((!hasrun) || (size >= NO_OFFSET_THRESHOLD)) {
         *readbytes += size * 4;
@@ -31120,6 +34943,7 @@ bool ra_portable_deserialize(roaring_array_t *answer, const char *buf,
     for (int32_t k = 0; k < size; ++k) {
         uint16_t tmp;
         memcpy(&tmp, keyscards + 4 * k + 2, sizeof(tmp));
+        tmp = croaring_letoh16(tmp);
         uint32_t thiscard = tmp + 1;
         bool isbitmap = (thiscard > DEFAULT_MAX_SIZE);
         bool isrun = false;
@@ -31141,7 +34965,7 @@ bool ra_portable_deserialize(roaring_array_t *answer, const char *buf,
                 return false;
             }
             // it is now safe to read
-            bitset_container_t *c = bitset_container_create();
+            bitset_container_t *c = bitset_container_create_uninitialized();
             if (c == NULL) {  // memory allocation failure
                 // Failed to allocate memory for a bitset container.
                 ra_clear(answer);  // we need to clear the containers already
@@ -31163,6 +34987,7 @@ bool ra_portable_deserialize(roaring_array_t *answer, const char *buf,
             }
             uint16_t n_runs;
             memcpy(&n_runs, buf, sizeof(uint16_t));
+            n_runs = croaring_letoh16(n_runs);
             size_t containersize = n_runs * sizeof(rle16_t);
             *readbytes += containersize;
             if (*readbytes > maxbytes) {  // data is corrupted?

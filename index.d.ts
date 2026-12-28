@@ -1612,6 +1612,74 @@ export interface RoaringBitmap32 extends ReadonlyRoaringBitmap32 {
   xorInPlace(values: Iterable<number>): this;
 
   /**
+   * Performs the union in place ("this = this OR serialized") with another bitmap,
+   * where the other bitmap is serialized in the portable format, writing the result in the current bitmap.
+   *
+   * The result is the same as deserializing the buffer with the "portable" format and calling orInPlace,
+   * but the serialized bitmap is used directly from the buffer, without creating a bitmap.
+   *
+   * Only the "portable" format is supported: the output of serialize("portable") or serialize(true),
+   * and of the Java, Go and C/C++ versions. The "croaring" format and the other formats are not supported.
+   *
+   * The whole content is validated before the bitmap is modified, so the buffer can come from an untrusted source.
+   * Throws an error if the buffer does not start with a valid bitmap: this bitmap is then unchanged.
+   * Unlike with deserialize, an empty buffer is an error. The bytes after the serialized bitmap are ignored.
+   *
+   * The buffer can have any alignment, it is not modified, and it is not used after the call.
+   * The content of a SharedArrayBuffer is copied first, as another thread could modify it during the operation.
+   *
+   * @param {Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer} serialized A Buffer or an Uint8Array that contains a bitmap serialized in the portable format.
+   * @returns {this} This RoaringBitmap32 instance.
+   * @memberof RoaringBitmap32
+   */
+  portableOrInPlace(serialized: Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer): this;
+
+  /**
+   * Performs a AND NOT operation in place ("this = this AND NOT serialized") with another bitmap,
+   * where the other bitmap is serialized in the portable format, writing the result in the current bitmap.
+   *
+   * The result is the same as deserializing the buffer with the "portable" format and calling andNotInPlace,
+   * but the serialized bitmap is used directly from the buffer, without creating a bitmap.
+   *
+   * Only the "portable" format is supported. The accepted buffers and the errors are the same as for portableOrInPlace.
+   *
+   * @param {Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer} serialized A Buffer or an Uint8Array that contains a bitmap serialized in the portable format.
+   * @returns {this} This RoaringBitmap32 instance.
+   * @memberof RoaringBitmap32
+   */
+  portableAndNotInPlace(serialized: Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer): this;
+
+  /**
+   * Performs the intersection in place ("this = this AND serialized") with another bitmap,
+   * where the other bitmap is serialized in the portable format, writing the result in the current bitmap.
+   *
+   * The result is the same as deserializing the buffer with the "portable" format and calling andInPlace,
+   * but the serialized bitmap is used directly from the buffer, without creating a bitmap.
+   *
+   * Only the "portable" format is supported. The accepted buffers and the errors are the same as for portableOrInPlace.
+   *
+   * @param {Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer} serialized A Buffer or an Uint8Array that contains a bitmap serialized in the portable format.
+   * @returns {this} This RoaringBitmap32 instance.
+   * @memberof RoaringBitmap32
+   */
+  portableAndInPlace(serialized: Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer): this;
+
+  /**
+   * Performs the symmetric union in place ("this = this XOR serialized") with another bitmap,
+   * where the other bitmap is serialized in the portable format, writing the result in the current bitmap.
+   *
+   * The result is the same as deserializing the buffer with the "portable" format and calling xorInPlace,
+   * but the serialized bitmap is used directly from the buffer, without creating a bitmap.
+   *
+   * Only the "portable" format is supported. The accepted buffers and the errors are the same as for portableOrInPlace.
+   *
+   * @param {Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer} serialized A Buffer or an Uint8Array that contains a bitmap serialized in the portable format.
+   * @returns {this} This RoaringBitmap32 instance.
+   * @memberof RoaringBitmap32
+   */
+  portableXorInPlace(serialized: Uint8Array | Int8Array | Uint8ClampedArray | ArrayBuffer | SharedArrayBuffer): this;
+
+  /**
    * Remove run-length encoding even when it is more space efficient.
    *
    * Return whether a change was applied.

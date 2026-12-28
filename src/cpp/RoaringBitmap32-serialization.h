@@ -209,6 +209,50 @@ void RoaringBitmap32_deserialize(const v8::FunctionCallbackInfo<v8::Value> & inf
   info.GetReturnValue().Set(info.This());
 }
 
+/**
+ * Combines the bitmap with a bitmap serialized in the portable format, reading it directly from the buffer.
+ * The function op validates the whole content before modifying the bitmap, and returns 0 if it is invalid.
+ */
+template <size_t (*op)(roaring_bitmap_t *, const char *, size_t)>
+void RoaringBitmap32_portableInPlace(const v8::FunctionCallbackInfo<v8::Value> & info) {
+  v8::Isolate * isolate = info.GetIsolate();
+  RoaringBitmap32 * self = ObjectWrap::TryUnwrap<RoaringBitmap32>(info.This(), isolate);
+  if (!self) {
+    return v8utils::throwError(isolate, ERROR_INVALID_OBJECT);
+  }
+  if (self->isFrozen()) {
+    return v8utils::throwError(isolate, ERROR_FROZEN);
+  }
+
+  v8utils::TypedArrayContent<uint8_t> input;
+  if (info.Length() == 0 || !input.set(isolate, info[0])) {
+    return v8utils::throwTypeError(isolate, "Buffer, Uint8Array, ArrayBuffer or SharedArrayBuffer expected");
+  }
+
+  size_t bytesRead = 0;
+  if (input.length != 0 && input.data != nullptr) {
+    if (input.backingStore->IsShared()) {
+      // Another thread could modify the content after it is validated: work on a private copy.
+      void * copy = gcaware_malloc(input.length);
+      if (copy == nullptr) {
+        return v8utils::throwError(isolate, "RoaringBitmap32 failed to allocate memory to copy a shared buffer");
+      }
+      memcpy(copy, input.data, input.length);
+      bytesRead = op(self->roaring, (const char *)copy, input.length);
+      gcaware_free(copy);
+    } else {
+      bytesRead = op(self->roaring, (const char *)input.data, input.length);
+    }
+  }
+
+  if (bytesRead == 0) {
+    return v8utils::throwError(isolate, "RoaringBitmap32 - the buffer does not contain a valid portable bitmap");
+  }
+
+  self->invalidate();
+  info.GetReturnValue().Set(info.This());
+}
+
 void RoaringBitmap32_deserializeAsyncStatic(const v8::FunctionCallbackInfo<v8::Value> & info) {
   v8::Isolate * isolate = info.GetIsolate();
   AddonData * addonData = AddonData::get(info);
