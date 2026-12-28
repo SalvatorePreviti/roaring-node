@@ -101,5 +101,5 @@
     "vitest": "^4.0.16"
   },
   "gypfile": true,
-  "roaring_version": "4.5.0"
+  "roaring_version": "5.8.2"
 }

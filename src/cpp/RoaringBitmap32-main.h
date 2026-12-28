@@ -852,6 +852,14 @@ void RoaringBitmap32_Init(v8::Local<v8::Object> exports, AddonData * addonData) 
   NODE_SET_PROTOTYPE_METHOD(ctor, "orCardinality", RoaringBitmap32_orCardinality);
   NODE_SET_PROTOTYPE_METHOD(ctor, "orInPlace", RoaringBitmap32_addMany);
   NODE_SET_PROTOTYPE_METHOD(ctor, "pop", RoaringBitmap32_pop);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableAndInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_and_inplace>);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableAndNotInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_andnot_inplace>);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableOrInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_or_inplace>);
+  NODE_SET_PROTOTYPE_METHOD(
+    ctor, "portableXorInPlace", RoaringBitmap32_portableInPlace<roaring_bitmap_portable_xor_inplace>);
   NODE_SET_PROTOTYPE_METHOD(ctor, "rangeCardinality", RoaringBitmap32_rangeCardinality);
   NODE_SET_PROTOTYPE_METHOD(ctor, "rangeUint32Array", RoaringBitmap32_rangeUint32Array);
   NODE_SET_PROTOTYPE_METHOD(ctor, "rank", RoaringBitmap32_rank);

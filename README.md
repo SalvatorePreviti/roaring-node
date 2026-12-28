@@ -99,6 +99,12 @@ console.log(
   "deserialized:",
   RoaringBitmap32.deserialize(serialized, false).toArray()
 );
+
+// Combine a bitmap with one serialized in the portable format, without deserializing it.
+// See also portableAndInPlace, portableAndNotInPlace and portableXorInPlace.
+const portable = bitmap2.serialize("portable");
+bitmap3.portableOrInPlace(portable);
+console.log("bitmap3.toArray():", bitmap3.toArray());
 ```
 
 # Other

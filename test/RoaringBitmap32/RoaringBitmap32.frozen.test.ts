@@ -31,6 +31,7 @@ describe("RoaringBitmap32 frozen", () => {
 
     it("throws when calling writable methods", () => {
       const bitmap = new RoaringBitmap32();
+      const portable = new RoaringBitmap32([1]).serialize("portable");
       bitmap.freeze();
 
       expect(() => bitmap.copyFrom([1])).to.throw(ERROR_FROZEN);
@@ -45,6 +46,10 @@ describe("RoaringBitmap32 frozen", () => {
       expect(() => bitmap.andNotInPlace([1])).to.throw(ERROR_FROZEN);
       expect(() => bitmap.andInPlace([1])).to.throw(ERROR_FROZEN);
       expect(() => bitmap.xorInPlace([1])).to.throw(ERROR_FROZEN);
+      expect(() => bitmap.portableOrInPlace(portable)).to.throw(ERROR_FROZEN);
+      expect(() => bitmap.portableAndNotInPlace(portable)).to.throw(ERROR_FROZEN);
+      expect(() => bitmap.portableAndInPlace(portable)).to.throw(ERROR_FROZEN);
+      expect(() => bitmap.portableXorInPlace(portable)).to.throw(ERROR_FROZEN);
       expect(() => bitmap.flipRange(0, 10)).to.throw(ERROR_FROZEN);
       expect(() => bitmap.addRange(0, 9)).to.throw(ERROR_FROZEN);
       expect(() => bitmap.removeRange(0, 8)).to.throw(ERROR_FROZEN);
@@ -143,6 +148,7 @@ describe("RoaringBitmap32 frozen", () => {
     it("offers a readonly view", () => {
       const bitmap = new RoaringBitmap32([1, 2, 3]);
       const readonlyView = bitmap.asReadonlyView() as RoaringBitmap32;
+      const portable = new RoaringBitmap32([1]).serialize("portable");
       expect(readonlyView).to.not.eq(bitmap);
       expect(readonlyView.isFrozen).to.be.true;
       expect(readonlyView.asReadonlyView()).eq(readonlyView);
@@ -160,6 +166,10 @@ describe("RoaringBitmap32 frozen", () => {
       expect(() => readonlyView.andNotInPlace([1])).to.throw(ERROR_FROZEN);
       expect(() => readonlyView.andInPlace([1])).to.throw(ERROR_FROZEN);
       expect(() => readonlyView.xorInPlace([1])).to.throw(ERROR_FROZEN);
+      expect(() => readonlyView.portableOrInPlace(portable)).to.throw(ERROR_FROZEN);
+      expect(() => readonlyView.portableAndNotInPlace(portable)).to.throw(ERROR_FROZEN);
+      expect(() => readonlyView.portableAndInPlace(portable)).to.throw(ERROR_FROZEN);
+      expect(() => readonlyView.portableXorInPlace(portable)).to.throw(ERROR_FROZEN);
       expect(() => readonlyView.flipRange(0, 10)).to.throw(ERROR_FROZEN);
       expect(() => readonlyView.addRange(0, 9)).to.throw(ERROR_FROZEN);
       expect(() => readonlyView.removeRange(0, 8)).to.throw(ERROR_FROZEN);
