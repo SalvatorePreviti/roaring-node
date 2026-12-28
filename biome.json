@@ -13,6 +13,8 @@
       "!**/submodules/**/*",
       "!**/package-lock.json",
       "!**/.clang-tidy",
+      "!**/*.md",
+      "!**/*.yml",
       "!**/*.h",
       "!**/*.c",
       "!**/*.cpp"
