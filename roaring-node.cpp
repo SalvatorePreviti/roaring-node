@@ -44,6 +44,63 @@
 #  define atomicDecrement32(ptr) __sync_sub_and_fetch(ptr, 1)
 #endif
 
+#line 1 "src/cpp/v8-compat.h"
+#ifndef ROARING_NODE_V8_COMPAT_
+#define ROARING_NODE_V8_COMPAT_
+
+#include <node.h>
+
+// V8 14.6 (Node 26, ABI 147) requires a type tag on internal fields and externals, and removed
+// PropertyCallbackInfo::This(). These helpers keep one spelling for every supported Node version.
+
+namespace v8compat {
+
+  inline v8::Local<v8::External> newExternal(v8::Isolate * isolate, void * value) {
+#if NODE_MODULE_VERSION >= 147
+    return v8::External::New(isolate, value, v8::kExternalPointerTypeTagDefault);
+#else
+    return v8::External::New(isolate, value);
+#endif
+  }
+
+  inline void * getExternalValue(const v8::Local<v8::External> & external) {
+#if NODE_MODULE_VERSION >= 147
+    return external->Value(v8::kExternalPointerTypeTagDefault);
+#else
+    return external->Value();
+#endif
+  }
+
+  inline void * getInternalField(const v8::Local<v8::Object> & object, int index) {
+#if NODE_MODULE_VERSION >= 147
+    return object->GetAlignedPointerFromInternalField(index, v8::kEmbedderDataTypeTagDefault);
+#else
+    return object->GetAlignedPointerFromInternalField(index);
+#endif
+  }
+
+  inline void setInternalField(const v8::Local<v8::Object> & object, int index, void * value) {
+#if NODE_MODULE_VERSION >= 147
+    object->SetAlignedPointerInInternalField(index, value, v8::kEmbedderDataTypeTagDefault);
+#else
+    object->SetAlignedPointerInInternalField(index, value);
+#endif
+  }
+
+  // The accessors are installed on the instances, so the holder is the receiver unless an object inherits from a bitmap.
+  template <typename T>
+  inline v8::Local<v8::Object> getAccessorTarget(const v8::PropertyCallbackInfo<T> & info) {
+#if NODE_MODULE_VERSION >= 147
+    return info.HolderV2();
+#else
+    return info.This();
+#endif
+  }
+
+}  // namespace v8compat
+
+#endif  // ROARING_NODE_V8_COMPAT_
+
 #line 1 "src/cpp/croaring.h"
 #ifndef ROARING_NODE_CROARING_
 #define ROARING_NODE_CROARING_
@@ -11554,7 +11611,7 @@ void croaringMemoryInitialize() {
 
 #endif  // ROARING_NODE_CROARING_
 
-#line 37 "src/cpp/includes.h"
+#line 38 "src/cpp/includes.h"
 
 #define NEW_LITERAL_V8_STRING(isolate, str, type) v8::String::NewFromUtf8Literal(isolate, str, type)
 
@@ -11672,7 +11729,7 @@ class AddonData final {
     if (external.IsEmpty()) {
       return nullptr;
     }
-    return reinterpret_cast<AddonData *>(external->Value());
+    return reinterpret_cast<AddonData *>(v8compat::getExternalValue(external));
   }
 
   inline void initialize() {
@@ -11681,7 +11738,7 @@ class AddonData final {
       return;
     }
 
-    external.Reset(isolate, v8::External::New(isolate, this));
+    external.Reset(isolate, v8compat::newExternal(isolate, this));
 
     auto context = isolate->GetCurrentContext();
 
@@ -11787,11 +11844,11 @@ class ObjectWrap {
       return nullptr;
     }
 
-    if ((uintptr_t)obj->GetAlignedPointerFromInternalField(1) != T::OBJECT_TOKEN) {
+    if ((uintptr_t)v8compat::getInternalField(obj, 1) != T::OBJECT_TOKEN) {
       return nullptr;
     }
 
-    return (T *)(obj->GetAlignedPointerFromInternalField(0));
+    return (T *)(v8compat::getInternalField(obj, 0));
   }
 
   template <class T>
@@ -16347,9 +16404,8 @@ void RoaringBitmap32_New(const v8::FunctionCallbackInfo<v8::Value> & info) {
     return v8utils::throwError(isolate, "RoaringBitmap32::ctor - failed to create native RoaringBitmap32 instance");
   }
 
-  int indices[2] = {0, 1};
-  void * values[2] = {instance, (void *)(RoaringBitmap32::OBJECT_TOKEN)};
-  holder->SetAlignedPointerInInternalFields(2, indices, values);
+  v8compat::setInternalField(holder, 0, instance);
+  v8compat::setInternalField(holder, 1, (void *)(RoaringBitmap32::OBJECT_TOKEN));
 
   instance->persistent.Reset(isolate, holder);
   instance->persistent.SetWeak(instance, RoaringBitmap32_WeakCallback, v8::WeakCallbackType::kParameter);
@@ -16455,19 +16511,22 @@ void RoaringBitmap32_asReadonlyView(const v8::FunctionCallbackInfo<v8::Value> & 
 }
 
 void RoaringBitmap32_size_getter(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value> & info) {
-  const RoaringBitmap32 * self = ObjectWrap::TryUnwrap<const RoaringBitmap32>(info.This(), info.GetIsolate());
+  const RoaringBitmap32 * self =
+    ObjectWrap::TryUnwrap<const RoaringBitmap32>(v8compat::getAccessorTarget(info), info.GetIsolate());
   auto size = self != nullptr ? self->getSize() : 0U;
   return size <= 0xFFFFFFFF ? info.GetReturnValue().Set((uint32_t)size) : info.GetReturnValue().Set((double)size);
 }
 
 void RoaringBitmap32_isEmpty_getter(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value> & info) {
-  const RoaringBitmap32 * self = ObjectWrap::TryUnwrap<const RoaringBitmap32>(info.This(), info.GetIsolate());
+  const RoaringBitmap32 * self =
+    ObjectWrap::TryUnwrap<const RoaringBitmap32>(v8compat::getAccessorTarget(info), info.GetIsolate());
   auto result = self == nullptr || self->isEmpty();
   return info.GetReturnValue().Set(result);
 }
 
 void RoaringBitmap32_isFrozen_getter(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value> & info) {
-  const RoaringBitmap32 * self = ObjectWrap::TryUnwrap<const RoaringBitmap32>(info.This(), info.GetIsolate());
+  const RoaringBitmap32 * self =
+    ObjectWrap::TryUnwrap<const RoaringBitmap32>(v8compat::getAccessorTarget(info), info.GetIsolate());
   info.GetReturnValue().Set(self == nullptr || self->isFrozen());
 }
 
@@ -17315,9 +17374,8 @@ void RoaringBitmap32BufferedIterator_New(const v8::FunctionCallbackInfo<v8::Valu
     return v8utils::throwError(isolate, "RoaringBitmap32BufferedIterator::ctor - allocation failed");
   }
 
-  int indices[2] = {0, 1};
-  void * values[2] = {instance, (void *)(RoaringBitmap32BufferedIterator::OBJECT_TOKEN)};
-  holder->SetAlignedPointerInInternalFields(2, indices, values);
+  v8compat::setInternalField(holder, 0, instance);
+  v8compat::setInternalField(holder, 1, (void *)(RoaringBitmap32BufferedIterator::OBJECT_TOKEN));
 
   info.GetReturnValue().Set(holder);
 
@@ -17402,7 +17460,7 @@ using namespace v8;
 void AddonData_DeleteInstance(void * addonData) { delete (AddonData *)addonData; }
 
 void InitRoaringNode(Local<Object> exports) {
-  v8::Isolate * isolate = exports->GetIsolate();
+  v8::Isolate * isolate = v8::Isolate::GetCurrent();
 
   v8::HandleScope scope(isolate);
 

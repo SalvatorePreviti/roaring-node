@@ -23,11 +23,11 @@ class ObjectWrap {
       return nullptr;
     }
 
-    if ((uintptr_t)obj->GetAlignedPointerFromInternalField(1) != T::OBJECT_TOKEN) {
+    if ((uintptr_t)v8compat::getInternalField(obj, 1) != T::OBJECT_TOKEN) {
       return nullptr;
     }
 
-    return (T *)(obj->GetAlignedPointerFromInternalField(0));
+    return (T *)(v8compat::getInternalField(obj, 0));
   }
 
   template <class T>

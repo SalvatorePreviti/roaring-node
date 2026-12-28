@@ -65,7 +65,7 @@ class AddonData final {
     if (external.IsEmpty()) {
       return nullptr;
     }
-    return reinterpret_cast<AddonData *>(external->Value());
+    return reinterpret_cast<AddonData *>(v8compat::getExternalValue(external));
   }
 
   inline void initialize() {
@@ -74,7 +74,7 @@ class AddonData final {
       return;
     }
 
-    external.Reset(isolate, v8::External::New(isolate, this));
+    external.Reset(isolate, v8compat::newExternal(isolate, this));
 
     auto context = isolate->GetCurrentContext();
 

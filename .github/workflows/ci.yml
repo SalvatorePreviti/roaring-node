@@ -12,13 +12,13 @@ jobs:
     name: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24.x"
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.14"
       - name: Configure python for node-gyp
         run: node ./scripts/ensure-python-env.js
       - run: npm install --exact --no-audit --no-save
@@ -35,17 +35,17 @@ jobs:
     needs: test
     strategy:
       matrix:
-        node-version: ["20.9.0", "22.8.0", "24.5.0", "25.0.0"]
-        os: [ubuntu-latest, macos-latest, windows-2022]
+        node-version: ["20.9.0", "22.8.0", "24.5.0", "25.0.0", "26.0.0"]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.14"
       - name: Configure python for node-gyp
         run: node ./scripts/ensure-python-env.js
       - run: npm install --exact --no-audit --no-save
@@ -60,13 +60,13 @@ jobs:
     needs: test
     strategy:
       matrix:
-        node-version: ["20.9.0", "22.8.0", "24.10.0", "25.0.0"]
+        node-version: ["20.9.0", "22.8.0", "24.10.0", "25.0.0", "26.0.0"]
     runs-on: ubuntu-latest
     container: node:${{ matrix.node-version }}-alpine
     steps:
       - name: Install Alpine build deps
         run: apk add --no-cache python3 py3-setuptools make g++ git bash
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Configure python for node-gyp
         run: node ./scripts/ensure-python-env.js /usr/bin/python3
       - run: npm install --exact --no-audit --no-save

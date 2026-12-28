@@ -33,6 +33,7 @@
 #  define atomicDecrement32(ptr) __sync_sub_and_fetch(ptr, 1)
 #endif
 
+#include "v8-compat.h"
 #include "croaring.h"
 
 #define NEW_LITERAL_V8_STRING(isolate, str, type) v8::String::NewFromUtf8Literal(isolate, str, type)
