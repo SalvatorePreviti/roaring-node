@@ -16,7 +16,7 @@ using namespace v8;
 void AddonData_DeleteInstance(void * addonData) { delete (AddonData *)addonData; }
 
 void InitRoaringNode(Local<Object> exports) {
-  v8::Isolate * isolate = exports->GetIsolate();
+  v8::Isolate * isolate = v8::Isolate::GetCurrent();
 
   v8::HandleScope scope(isolate);
 

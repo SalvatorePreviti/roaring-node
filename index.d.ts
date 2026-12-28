@@ -226,12 +226,7 @@ export enum FileSerializationFormat {
 }
 
 export type SerializationFormatType =
-  | SerializationFormat
-  | "croaring"
-  | "portable"
-  | "unsafe_frozen_croaring"
-  | "uint32_array"
-  | boolean;
+  SerializationFormat | "croaring" | "portable" | "unsafe_frozen_croaring" | "uint32_array" | boolean;
 
 export type FileSerializationFormatType =
   | SerializationFormatType

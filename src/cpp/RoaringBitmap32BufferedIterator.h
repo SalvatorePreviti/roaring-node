@@ -147,9 +147,8 @@ void RoaringBitmap32BufferedIterator_New(const v8::FunctionCallbackInfo<v8::Valu
     return v8utils::throwError(isolate, "RoaringBitmap32BufferedIterator::ctor - allocation failed");
   }
 
-  int indices[2] = {0, 1};
-  void * values[2] = {instance, (void *)(RoaringBitmap32BufferedIterator::OBJECT_TOKEN)};
-  holder->SetAlignedPointerInInternalFields(2, indices, values);
+  v8compat::setInternalField(holder, 0, instance);
+  v8compat::setInternalField(holder, 1, (void *)(RoaringBitmap32BufferedIterator::OBJECT_TOKEN));
 
   info.GetReturnValue().Set(holder);
 

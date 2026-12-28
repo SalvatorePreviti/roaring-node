@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.3.10/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "files": {
     "includes": [
       "**",
@@ -13,6 +13,8 @@
       "!**/submodules/**/*",
       "!**/package-lock.json",
       "!**/.clang-tidy",
+      "!**/*.md",
+      "!**/*.yml",
       "!**/*.h",
       "!**/*.c",
       "!**/*.cpp"
