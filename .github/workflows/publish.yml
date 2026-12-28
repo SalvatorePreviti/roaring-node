@@ -30,7 +30,7 @@ jobs:
           node-version: "24.x"
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: "3.11"
       - name: Configure python for node-gyp
         run: node ./scripts/ensure-python-env.js
 
@@ -190,7 +190,8 @@ jobs:
         if: runner.os != 'Linux'
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          # Node 20.9 builds with the node-gyp 9 of its npm, which needs distutils: gone in Python 3.12
+          python-version: "3.11"
       - name: Configure python for node-gyp (non-Linux)
         if: runner.os != 'Linux'
         run: node ./scripts/ensure-python-env.js
@@ -287,7 +288,7 @@ jobs:
           node-version: 24.x
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: "3.11"
       - name: Configure python for node-gyp
         run: node ./scripts/ensure-python-env.js
 
@@ -317,7 +318,7 @@ jobs:
           node-version: 24.x
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: "3.11"
       - name: Configure python for node-gyp
         run: node ./scripts/ensure-python-env.js
 
